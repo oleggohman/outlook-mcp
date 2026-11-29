@@ -16,7 +16,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::mcp::client;
+use crate::mcp::{client, proto};
 
 /// Label of the agent for the default cache directory; the label of any
 /// other directory is this, a dot and a hash of the directory.
@@ -236,6 +236,204 @@ fn stop(child: &mut Child, pid: u32) {
         let _ = child.kill();
     }
     let _ = child.wait();
+}
+
+/// Exit status of `kickstart` for a label that is not loaded (Task 1 spike).
+pub const NOT_LOADED: i32 = 113;
+
+/// Exit status of `bootstrap` for a job that is loaded already (Task 1
+/// spike). A real failure can have it too, so it is believed only when the
+/// `kickstart` after it does not say [`NOT_LOADED`].
+pub const ALREADY_LOADED: i32 = 5;
+
+/// Timeout of `kickstart`: it blocks until launchd spawns the job, which
+/// is up to [`THROTTLE_SECS`] after the previous spawn.
+pub const KICKSTART_TIMEOUT: Duration = Duration::from_secs(THROTTLE_SECS + 5);
+
+/// Timeout of every other `launchctl` verb.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After this long no new `bootstrap` is begun (Task 1 spike: `bootstrap`
+/// right after `bootout` works at once, so this is a reserve).
+const LOAD_WAIT: Duration = Duration::from_secs(3);
+
+/// Pause between a `kickstart` that found the job not loaded and the next
+/// `bootstrap`.
+const LOAD_RETRY: Duration = Duration::from_millis(100);
+
+/// How a start of the agent ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Started {
+    /// launchd spawned the job, or it was running already.
+    Spawned,
+    /// `kickstart` ran past its timeout; the spawn is still pending in
+    /// launchd (killing `launchctl` does not cancel it).
+    Pending,
+}
+
+/// The LaunchAgent `label` of the user `uid` whose plist lives in `home`.
+#[derive(Debug)]
+pub struct Agent {
+    label: String,
+    home: PathBuf,
+    uid: u32,
+    ctl: Box<dyn Launchctl>,
+    /// The service log, named in error texts.
+    log: PathBuf,
+    /// After this long no new `bootstrap` is begun; tests shorten it.
+    pub(crate) load_wait: Duration,
+}
+
+impl Agent {
+    pub fn new(
+        label: String,
+        home: PathBuf,
+        uid: u32,
+        ctl: Box<dyn Launchctl>,
+        log: PathBuf,
+    ) -> Agent {
+        Agent {
+            label,
+            home,
+            uid,
+            ctl,
+            log,
+            load_wait: LOAD_WAIT,
+        }
+    }
+
+    /// The path of the plist.
+    pub fn plist_path(&self) -> PathBuf {
+        plist_path(&self.home, &self.label)
+    }
+
+    /// Make the agent's plist `want` and start the job: with the plist
+    /// current only `kickstart` it (loading it when launchd does not know
+    /// it), otherwise write the plist, `bootout` the old job and load and
+    /// start the new one. Returns when the job was spawned, or when the
+    /// spawn is pending after a `kickstart` that timed out. An error is the
+    /// text for the user, naming the `launchctl` step that failed.
+    pub fn ensure_started(&mut self, want: &str) -> Result<Started, String> {
+        let path = self.plist_path();
+        let target = format!("gui/{}/{}", self.uid, self.label);
+        if std::fs::read(&path).ok().as_deref() == Some(want.as_bytes()) {
+            let k = self.run(&["kickstart", &target], KICKSTART_TIMEOUT)?;
+            return match k {
+                k if k.timed_out => Ok(Started::Pending),
+                k if k.code == Some(0) => Ok(Started::Spawned),
+                k if k.code == Some(NOT_LOADED) => self.load_and_start(&path, &target),
+                k => Err(self.failed("kickstart", &k)),
+            };
+        }
+        write_plist(&path, want).map_err(|e| self.text(&e))?;
+        // It may not be loaded; whatever it says, the load below tells.
+        let _ = self.ctl.run(&["bootout", &target], RUN_TIMEOUT);
+        self.load_and_start(&path, &target)
+    }
+
+    /// `bootstrap` the plist at `path` and `kickstart` the job, again while
+    /// the `kickstart` finds it not loaded, until [`Agent::load_wait`] has
+    /// passed. A `bootstrap` of [`ALREADY_LOADED`] counts as loaded (another
+    /// client was first) unless the `kickstart` after it disagrees.
+    fn load_and_start(&mut self, path: &Path, target: &str) -> Result<Started, String> {
+        let plist = utf8(path.as_os_str())
+            .map_err(|e| self.text(&e))?
+            .to_string();
+        let domain = format!("gui/{}", self.uid);
+        let begun = Instant::now();
+        loop {
+            let b = self.run(&["bootstrap", &domain, &plist], RUN_TIMEOUT)?;
+            if b.timed_out || !matches!(b.code, Some(0) | Some(ALREADY_LOADED)) {
+                return Err(self.failed("bootstrap", &b));
+            }
+            let k = self.run(&["kickstart", target], KICKSTART_TIMEOUT)?;
+            if k.timed_out {
+                return Ok(Started::Pending);
+            }
+            match k.code {
+                Some(0) => return Ok(Started::Spawned),
+                Some(NOT_LOADED) => {}
+                _ => return Err(self.failed("kickstart", &k)),
+            }
+            if begun.elapsed() >= self.load_wait {
+                return Err(if b.code == Some(ALREADY_LOADED) {
+                    self.failed("bootstrap", &b)
+                } else {
+                    self.failed("kickstart", &k)
+                });
+            }
+            thread::sleep(LOAD_RETRY);
+        }
+    }
+
+    /// Run `launchctl` with `args`; one that cannot be run is an error text.
+    fn run(&mut self, args: &[&str], timeout: Duration) -> Result<Ran, String> {
+        self.ctl.run(args, timeout).map_err(|e| {
+            self.text(&format!(
+                "launchctl {} could not be run: {e}",
+                args.first().unwrap_or(&"")
+            ))
+        })
+    }
+
+    /// The error text of `launchctl <verb>` that ended with `ran`: its
+    /// status and the first line of its stderr.
+    fn failed(&self, verb: &str, ran: &Ran) -> String {
+        let status = match ran.code {
+            _ if ran.timed_out => "timed out".to_string(),
+            Some(code) => code.to_string(),
+            None => "killed".to_string(),
+        };
+        let first = ran.stderr.lines().find(|l| !l.trim().is_empty());
+        let stderr = proto::one_line(first.unwrap_or(""));
+        let detail = if stderr.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr}")
+        };
+        self.text(&format!("launchctl {verb} failed ({status}){detail}"))
+    }
+
+    /// The text for the user of a start that failed with `what`.
+    fn text(&self, what: &str) -> String {
+        format!(
+            "the refresh service could not be started: {what}. If hxprobe is turned off in \
+             System Settings, General, Login Items & Extensions, turn it on, then call \
+             again. Log: {}",
+            self.log.display()
+        )
+    }
+}
+
+/// Write `text` to the plist at `path`, mode 0644, through a temporary file
+/// in the same directory that is renamed over it; the directory is created
+/// when missing.
+fn write_plist(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let fail = |p: &Path, e: std::io::Error| format!("cannot write {}: {e}", p.display());
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    std::fs::create_dir_all(dir).map_err(|e| fail(dir, e))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        // The mode above is narrowed by the umask; the plist must be 0644.
+        f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(path, e));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -525,5 +723,321 @@ mod tests {
     fn system_launchctl_default_program_is_bin_launchctl() {
         assert_eq!(SystemLaunchctl::default().program(), Path::new(PROGRAM));
         assert_eq!(PROGRAM, "/bin/launchctl");
+    }
+
+    mod agent {
+        use super::super::*;
+        use super::StubDir;
+        use crate::testutil::{fake_ran, fake_timed_out, FakeLaunchctl};
+        use std::os::unix::fs::PermissionsExt;
+
+        const WANT: &str = "<plist>wanted</plist>\n";
+
+        fn kick() -> Vec<String> {
+            vec!["kickstart".into(), "gui/501/l".into()]
+        }
+
+        fn boot(home: &Path) -> Vec<String> {
+            vec![
+                "bootstrap".into(),
+                "gui/501".into(),
+                plist_path(home, "l").to_str().unwrap().into(),
+            ]
+        }
+
+        fn out() -> Vec<String> {
+            vec!["bootout".into(), "gui/501/l".into()]
+        }
+
+        /// An agent `l` of uid 501 in a temporary home, with the load wait
+        /// shortened.
+        fn agent(t: &StubDir, fake: &FakeLaunchctl) -> Agent {
+            let mut a = Agent::new(
+                "l".into(),
+                t.0.clone(),
+                501,
+                Box::new(fake.clone()),
+                PathBuf::from("/c/service.log"),
+            );
+            a.load_wait = Duration::from_millis(300);
+            a
+        }
+
+        /// The plist in the home of `t` holds `text`.
+        fn install(t: &StubDir, text: &str) {
+            let path = plist_path(&t.0, "l");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn ran(code: i32, stderr: &str) -> Result<Ran, String> {
+            Ok(fake_ran(code, "", stderr))
+        }
+
+        #[test]
+        fn current_plist_and_kickstart_0_is_one_call() {
+            let t = StubDir::new("agent-one");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Spawned));
+            assert_eq!(fake.calls(), vec![kick()]);
+        }
+
+        #[test]
+        fn current_plist_not_loaded_is_bootstrapped() {
+            let t = StubDir::new("agent-113");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![ran(NOT_LOADED, ""), ran(0, "")]);
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Spawned));
+            assert_eq!(fake.calls(), vec![kick(), boot(&t.0), kick()]);
+        }
+
+        #[test]
+        fn current_plist_other_kickstart_status_is_an_error_without_bootstrap() {
+            let t = StubDir::new("agent-k5");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![ran(5, "Input/output error")]);
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            assert!(
+                err.contains("launchctl kickstart failed (5): Input/output error"),
+                "{err}"
+            );
+            assert_eq!(fake.calls(), vec![kick()]);
+        }
+
+        #[test]
+        fn bootstrap_5_counts_as_already_loaded() {
+            let t = StubDir::new("agent-race");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![ran(NOT_LOADED, ""), ran(0, "")]);
+            fake.answer(
+                "bootstrap",
+                vec![ran(ALREADY_LOADED, "Bootstrap failed: 5")],
+            );
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Spawned));
+            assert_eq!(fake.calls(), vec![kick(), boot(&t.0), kick()]);
+        }
+
+        #[test]
+        fn bootstrap_5_and_never_loaded_names_bootstrap() {
+            let t = StubDir::new("agent-race-fail");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![ran(NOT_LOADED, "Could not find service")]);
+            fake.answer(
+                "bootstrap",
+                vec![ran(ALREADY_LOADED, "Bootstrap failed: 5")],
+            );
+            let started = Instant::now();
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            assert!(started.elapsed() >= Duration::from_millis(300));
+            assert!(
+                err.contains("launchctl bootstrap failed (5): Bootstrap failed: 5"),
+                "{err}"
+            );
+            let calls = fake.calls();
+            // Retried, and always a bootstrap followed by a kickstart.
+            assert!(calls.len() >= 5, "{calls:?}");
+            assert_eq!(calls[0], kick());
+            for pair in calls[1..].chunks(2) {
+                assert_eq!(pair, [boot(&t.0), kick()]);
+            }
+        }
+
+        #[test]
+        fn other_bootstrap_status_is_an_error_at_once() {
+            let t = StubDir::new("agent-b1");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![ran(NOT_LOADED, "")]);
+            fake.answer("bootstrap", vec![ran(1, "Operation not permitted")]);
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            assert!(
+                err.contains("launchctl bootstrap failed (1): Operation not permitted"),
+                "{err}"
+            );
+            assert_eq!(fake.calls(), vec![kick(), boot(&t.0)]);
+        }
+
+        #[test]
+        fn missing_plist_is_written_and_loaded() {
+            let t = StubDir::new("agent-missing");
+            let fake = FakeLaunchctl::new();
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Spawned));
+            let path = plist_path(&t.0, "l");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), WANT);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+            let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, vec![OsString::from("l.plist")]);
+            assert_eq!(fake.calls(), vec![out(), boot(&t.0), kick()]);
+        }
+
+        #[test]
+        fn different_plist_is_replaced() {
+            let t = StubDir::new("agent-differs");
+            install(&t, "<plist>old</plist>\n");
+            let fake = FakeLaunchctl::new();
+            fake.answer("bootout", vec![ran(5, "Boot-out failed")]);
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Spawned));
+            assert_eq!(
+                std::fs::read_to_string(plist_path(&t.0, "l")).unwrap(),
+                WANT
+            );
+            assert_eq!(fake.calls(), vec![out(), boot(&t.0), kick()]);
+        }
+
+        #[test]
+        fn a_bootout_that_cannot_run_is_ignored() {
+            let t = StubDir::new("agent-bootout-err");
+            let fake = FakeLaunchctl::new();
+            fake.answer("bootout", vec![Err("no launchctl".into())]);
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Spawned));
+            assert_eq!(fake.calls(), vec![out(), boot(&t.0), kick()]);
+        }
+
+        #[test]
+        fn load_is_retried_while_the_bootout_is_in_progress() {
+            let t = StubDir::new("agent-retry");
+            let fake = FakeLaunchctl::new();
+            fake.answer(
+                "bootstrap",
+                vec![ran(ALREADY_LOADED, ""), ran(ALREADY_LOADED, ""), ran(0, "")],
+            );
+            fake.answer(
+                "kickstart",
+                vec![ran(NOT_LOADED, ""), ran(NOT_LOADED, ""), ran(0, "")],
+            );
+            let mut a = agent(&t, &fake);
+            a.load_wait = Duration::from_secs(3);
+            assert_eq!(a.ensure_started(WANT), Ok(Started::Spawned));
+            let b = boot(&t.0);
+            assert_eq!(
+                fake.calls(),
+                vec![out(), b.clone(), kick(), b.clone(), kick(), b, kick()]
+            );
+        }
+
+        #[test]
+        fn failing_kickstart_after_a_load_names_kickstart() {
+            let t = StubDir::new("agent-load-k5");
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![ran(5, "Input/output error")]);
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            assert!(err.contains("launchctl kickstart failed (5)"), "{err}");
+            assert_eq!(fake.calls(), vec![out(), boot(&t.0), kick()]);
+        }
+
+        #[test]
+        fn kickstart_has_its_own_timeout_and_other_verbs_ten_seconds() {
+            assert_eq!(KICKSTART_TIMEOUT, Duration::from_secs(THROTTLE_SECS + 5));
+            let t = StubDir::new("agent-timeouts");
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![ran(NOT_LOADED, ""), ran(0, "")]);
+            fake.answer("bootstrap", vec![ran(ALREADY_LOADED, ""), ran(0, "")]);
+            let mut a = agent(&t, &fake);
+            a.load_wait = Duration::from_secs(3);
+            assert_eq!(a.ensure_started(WANT), Ok(Started::Spawned));
+            let ten = Duration::from_secs(10);
+            assert_eq!(
+                fake.timeouts(),
+                vec![ten, ten, KICKSTART_TIMEOUT, ten, KICKSTART_TIMEOUT]
+            );
+        }
+
+        #[test]
+        fn a_kickstart_that_times_out_is_pending() {
+            let t = StubDir::new("agent-pending");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![Ok(fake_timed_out())]);
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Pending));
+            assert_eq!(fake.calls(), vec![kick()]);
+
+            // The same after a load.
+            let t = StubDir::new("agent-pending-load");
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![Ok(fake_timed_out())]);
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Pending));
+            assert_eq!(fake.calls(), vec![out(), boot(&t.0), kick()]);
+        }
+
+        #[test]
+        fn error_text_is_the_documented_one_with_one_line_of_stderr() {
+            let t = StubDir::new("agent-text");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            let long = "x".repeat(400);
+            fake.answer(
+                "kickstart",
+                vec![ran(5, &format!("first\tline {long}\nsecond line\n"))],
+            );
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            let stderr = crate::mcp::proto::one_line(&format!("first\tline {long}"));
+            assert_eq!(stderr.chars().count(), 300);
+            assert_eq!(
+                err,
+                format!(
+                    "the refresh service could not be started: launchctl kickstart failed \
+                     (5): {stderr}. If hxprobe is turned off in System Settings, General, \
+                     Login Items & Extensions, turn it on, then call again. \
+                     Log: /c/service.log"
+                )
+            );
+            assert!(!err.contains("second line"));
+        }
+
+        #[test]
+        fn a_killed_launchctl_has_no_status_number() {
+            let t = StubDir::new("agent-killed");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            fake.answer("kickstart", vec![ran(NOT_LOADED, "")]);
+            fake.answer("bootstrap", vec![Ok(fake_timed_out())]);
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            assert!(
+                err.contains("launchctl bootstrap failed (timed out). "),
+                "{err}"
+            );
+            fake.answer(
+                "bootstrap",
+                vec![Ok(Ran {
+                    stderr: "gone".into(),
+                    ..Default::default()
+                })],
+            );
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            assert!(
+                err.contains("launchctl bootstrap failed (killed): gone. "),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn a_launchctl_that_cannot_run_names_its_path() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("agent-norun");
+            install(&t, WANT);
+            let missing = t.0.join("no-launchctl");
+            let mut a = Agent::new(
+                "l".into(),
+                t.0.clone(),
+                501,
+                Box::new(SystemLaunchctl::new(missing.clone())),
+                PathBuf::from("/c/service.log"),
+            );
+            let err = a.ensure_started(WANT).unwrap_err();
+            assert!(
+                err.starts_with("the refresh service could not be started: "),
+                "{err}"
+            );
+            assert!(err.contains(missing.to_str().unwrap()), "{err}");
+        }
     }
 }

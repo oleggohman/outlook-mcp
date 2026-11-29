@@ -537,7 +537,7 @@ fn shell_quoted(path: &Path) -> String {
 /// characters and the line and paragraph separators count as spaces,
 /// characters that are not shown or that change the direction of the text
 /// are dropped, and words are set apart by one space each.
-fn one_line(note: &str) -> String {
+pub(crate) fn one_line(note: &str) -> String {
     let hidden = |c: char| {
         matches!(
             c,
