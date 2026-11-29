@@ -909,7 +909,8 @@ usage:
   hxprobe service --uninstall [--cache-dir <dir>]
                                      macOS: remove the launch agent of the cache
                                      directory (bootout and delete its plist);
-                                     a running service is left to --stop
+                                     a service not started by launchd is left
+                                     to --stop
   hxprobe --version                  print the version
 
 Work on a snapshot, not the live store: Outlook holds HxStore.lock and
