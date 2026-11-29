@@ -111,7 +111,10 @@ fn mcp_with(
         .stderr(Stdio::piped())
         // The in-process mode: these tests start no refresh service.
         .env("HXPROBE_SERVICE", "0")
-        .env_remove("HXPROBE_TEST_BUILD_DELAY_MS");
+        .env_remove("HXPROBE_TEST_BUILD_DELAY_MS")
+        // Never the real launchd, also where a test turns the service on.
+        .env("HXPROBE_TEST_START", "spawn")
+        .env_remove("HXPROBE_TEST_LAUNCHCTL");
     configure(&mut cmd);
     let mut child = Running(spawn(&mut cmd));
     let out = drain(child.0.stdout.take().unwrap());
@@ -1098,6 +1101,8 @@ impl Session {
             .env("HXPROBE_SERVICE", "0")
             .env("HOME", &d.0)
             .env_remove("HXPROBE_TEST_BUILD_DELAY_MS")
+            .env("HXPROBE_TEST_START", "spawn")
+            .env_remove("HXPROBE_TEST_LAUNCHCTL")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

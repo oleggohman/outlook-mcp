@@ -952,9 +952,14 @@ fn two_clients_starting_at_once_end_with_one_service() {
 
 /// Pids of the child processes of this test process.
 fn own_children() -> Vec<u32> {
+    children_of(std::process::id())
+}
+
+/// Pids of the child processes of `pid`.
+fn children_of(pid: u32) -> Vec<u32> {
     let out = Command::new("pgrep")
         .arg("-P")
-        .arg(std::process::id().to_string())
+        .arg(pid.to_string())
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout)
@@ -1216,8 +1221,23 @@ struct Mcp {
 /// How long a response of `hxprobe mcp` may take.
 const RESPONSE: Duration = Duration::from_secs(60);
 
+/// Whether the program under test reads `HXPROBE_TEST_START` and
+/// `HXPROBE_TEST_LAUNCHCTL`: only a debug build does (the tests and the
+/// program are built alike).
+fn test_hooks() -> bool {
+    cfg!(debug_assertions)
+}
+
+/// Whether `hxprobe mcp` in service mode would start the real launch agent:
+/// on macOS without the test hooks. Every test that starts it in service
+/// mode returns early then.
+fn mcp_reaches_launchd() -> bool {
+    cfg!(target_os = "macos") && !test_hooks()
+}
+
 /// Start `hxprobe mcp --store <store> --cache-dir <cache> <args>` in service
-/// mode (`HXPROBE_SERVICE` removed) with `HOME` in `d` and `configure`
+/// mode (`HXPROBE_SERVICE` removed, the service started as a detached child
+/// with `HXPROBE_TEST_START=spawn`) with `HOME` in `d` and `configure`
 /// applied.
 fn spawn_mcp_with(
     d: &Dir,
@@ -1252,6 +1272,9 @@ fn spawn_mcp_on(
         .args(args)
         .env_remove("HXPROBE_SERVICE")
         .env_remove("HXPROBE_TEST_BUILD_DELAY_MS")
+        // The service as a detached child; never the real launchd.
+        .env("HXPROBE_TEST_START", "spawn")
+        .env_remove("HXPROBE_TEST_LAUNCHCTL")
         .env("HOME", &d.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1371,6 +1394,9 @@ fn wait_for_losers(d: &Dir, logs: &[String]) {
 
 #[test]
 fn mcp_session_in_service_mode() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     let _s = serial();
     let d = Dir::new();
     let mut m = spawn_mcp(&d);
@@ -1404,6 +1430,9 @@ fn mcp_session_in_service_mode() {
 
 #[test]
 fn two_servers_started_at_once_share_one_service() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     let _s = serial();
     let d = Dir::new();
     let mut a = spawn_mcp(&d);
@@ -1424,6 +1453,9 @@ fn two_servers_started_at_once_share_one_service() {
 
 #[test]
 fn refresh_gives_a_later_build_that_an_open_server_reopens() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     let _s = serial();
     let d = Dir::new();
     let mut a = spawn_mcp(&d);
@@ -1460,6 +1492,9 @@ fn store_mode(d: &Dir, mode: u32) {
 
 #[test]
 fn unreadable_store_with_a_database_is_served_and_names_the_permission() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     if is_root() {
         return;
     }
@@ -1500,6 +1535,9 @@ fn assert_remedy(d: &Dir, e: &str) {
 
 #[test]
 fn unreadable_store_without_a_database_is_a_tool_error() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     if is_root() {
         return;
     }
@@ -1521,6 +1559,9 @@ fn unreadable_store_without_a_database_is_a_tool_error() {
 
 #[test]
 fn server_denied_the_store_keeps_an_older_service_from_the_first_contact() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     if is_root() {
         return;
     }
@@ -1624,6 +1665,9 @@ fn store_that_cannot_be_examined_makes_the_service_exit_77() {
 
 #[test]
 fn server_serves_a_store_that_cannot_be_examined_and_names_the_remedy() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     if is_root() {
         return;
     }
@@ -1642,6 +1686,9 @@ fn server_serves_a_store_that_cannot_be_examined_and_names_the_remedy() {
 
 #[test]
 fn server_whose_default_lookup_is_denied_names_the_remedy_and_starts_no_service() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     if is_root() {
         return;
     }
@@ -1688,6 +1735,9 @@ fn server_whose_default_lookup_is_denied_names_the_remedy_and_starts_no_service(
 
 #[test]
 fn server_started_without_access_recovers_after_the_grant_without_a_restart() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     if is_root() {
         return;
     }
@@ -1733,6 +1783,9 @@ fn server_started_without_access_recovers_after_the_grant_without_a_restart() {
 
 #[test]
 fn too_long_socket_path_means_fallback_mode() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     let _s = serial();
     let d = Dir::new();
     let cache = d.0.join("x".repeat(120));
@@ -1754,6 +1807,9 @@ fn too_long_socket_path_means_fallback_mode() {
 
 #[test]
 fn second_store_on_the_same_cache_directory_is_refused() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     let _s = serial();
     let d = Dir::new();
     let mut a = spawn_mcp(&d);
@@ -1778,6 +1834,9 @@ fn second_store_on_the_same_cache_directory_is_refused() {
 
 #[test]
 fn server_started_with_sigchld_ignored_still_starts_a_service() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     let _s = serial();
     let d = Dir::new();
     let mut m = spawn_mcp_with(&d, &d.store(), &d.cache(), &[], |cmd| {
@@ -1797,6 +1856,9 @@ fn server_started_with_sigchld_ignored_still_starts_a_service() {
 
 #[test]
 fn stop_with_a_server_kept_open_and_the_next_call_starts_a_new_service() {
+    if mcp_reaches_launchd() {
+        return;
+    }
     let _s = serial();
     let d = Dir::new();
     let mut m = spawn_mcp(&d);
@@ -1816,4 +1878,148 @@ fn stop_with_a_server_kept_open_and_the_next_call_starts_a_new_service() {
     assert_eq!(next["service"]["running"], true, "{next}\n{}", m.log());
     assert_ne!(next["service"]["pid"], pid);
     assert_eq!(next["last_error"], Value::Null, "{next}");
+}
+
+/// A stand-in for `launchctl` at `<d>/launchctl` that appends its
+/// arguments to `<d>/launchctl.calls` and answers by verb: `kickstart`
+/// runs `kickstart` (shell code), `print` exits 113 (not loaded), every
+/// other verb exits 0. Never the real `/bin/launchctl`.
+#[cfg(target_os = "macos")]
+fn stub_launchctl(d: &Dir, kickstart: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = d.0.join("launchctl");
+    let script = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> '{calls}'\n\
+         case \"$1\" in\n\
+         kickstart) {kickstart} ;;\n\
+         print) exit 113 ;;\n\
+         *) exit 0 ;;\n\
+         esac\n",
+        calls = d.0.join("launchctl.calls").display(),
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// The `kickstart` of [`stub_launchctl`] that does what launchd does: it
+/// starts the service of `d` detached, with its output in `service.log`
+/// and no pipe of the server, and exits at once.
+#[cfg(target_os = "macos")]
+fn kickstart_starts_the_service(d: &Dir) -> String {
+    format!(
+        "'{program}' service --store '{store}' --cache-dir '{cache}' \
+         </dev/null >>'{cache}/service.log' 2>&1 & exit 0",
+        program = env!("CARGO_BIN_EXE_hxprobe"),
+        store = d.store().display(),
+        cache = d.cache().display(),
+    )
+}
+
+/// The `launchctl` calls [`stub_launchctl`] recorded, one per line.
+#[cfg(target_os = "macos")]
+fn launchctl_calls(d: &Dir) -> String {
+    std::fs::read_to_string(d.0.join("launchctl.calls")).unwrap_or_default()
+}
+
+/// [`spawn_mcp`] with the service started through the launch agent, run by
+/// the stub `launchctl` at `ctl`.
+#[cfg(target_os = "macos")]
+fn spawn_mcp_launchd(d: &Dir, ctl: &std::path::Path) -> Mcp {
+    spawn_mcp_with(d, &d.store(), &d.cache(), &[], |cmd| {
+        cmd.env("HXPROBE_TEST_START", "launchd")
+            .env("HXPROBE_TEST_LAUNCHCTL", ctl);
+    })
+}
+
+/// The plist files under `<d>/Library/LaunchAgents`.
+#[cfg(target_os = "macos")]
+fn plists(d: &Dir) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(d.0.join("Library/LaunchAgents")) else {
+        return Vec::new();
+    };
+    rd.map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "plist"))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mcp_on_macos_starts_the_service_through_the_launch_agent() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    let ctl = stub_launchctl(&d, &kickstart_starts_the_service(&d));
+    let mut m = spawn_mcp_launchd(&d, &ctl);
+    let st = m.tool("store_status");
+    assert_eq!(st["service"]["running"], true, "{st}\n{}", m.log());
+    assert_eq!(st["service"]["version"], VERSION);
+    // The server started no service of its own.
+    assert_eq!(children_of(m.child.id()), Vec::<u32>::new(), "{}", m.log());
+    let calls = launchctl_calls(&d);
+    assert!(calls.contains("bootstrap gui/"), "{calls}");
+    assert!(calls.contains("kickstart "), "{calls}");
+    let found = plists(&d);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let plist = std::fs::read_to_string(&found[0]).unwrap();
+    let store = std::fs::canonicalize(d.store()).unwrap();
+    for want in [
+        format!("<string>{}</string>", env!("CARGO_BIN_EXE_hxprobe")),
+        format!("<string>{}</string>", store.display()),
+        format!("<string>{}</string>", d.cache().display()),
+        format!(
+            "<string>{}</string>",
+            d.cache().join("service.log").display()
+        ),
+    ] {
+        assert!(plist.contains(&want), "{want} not in {plist}");
+    }
+    assert_eq!(m.close().code(), Some(0), "{}", m.log());
+    // The service lives on, started by the stub, not by the server.
+    let v = request(&d, &Request::Status).unwrap();
+    assert_eq!(v["pid"], st["service"]["pid"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mcp_on_macos_reports_a_failed_kickstart_and_spawns_nothing() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    let ctl = stub_launchctl(&d, "echo 'kickstart refused' >&2; exit 5");
+    let mut m = spawn_mcp_launchd(&d, &ctl);
+    let e = m.tool_error("list_messages");
+    assert!(
+        e.contains("the refresh service could not be started: launchctl kickstart failed"),
+        "{e}\n{}",
+        m.log()
+    );
+    assert!(e.contains("kickstart refused"), "{e}");
+    assert!(!d.sock().exists());
+    assert!(!d.cache().join(LOCK_NAME).exists());
+    assert_eq!(children_of(m.child.id()), Vec::<u32>::new(), "{}", m.log());
+    assert_eq!(m.close().code(), Some(0), "{}", m.log());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mcp_with_launchd_test_start_and_no_launchctl_exits_1() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    let mut m = spawn_mcp_with(&d, &d.store(), &d.cache(), &[], |cmd| {
+        cmd.env("HXPROBE_TEST_START", "launchd");
+    });
+    assert_eq!(m.close().code(), Some(1), "{}", m.log());
+    let log = m.log();
+    assert!(log.contains("HXPROBE_TEST_LAUNCHCTL"), "{log}");
+    assert!(plists(&d).is_empty());
+    assert!(!d.cache().join(LOCK_NAME).exists());
 }

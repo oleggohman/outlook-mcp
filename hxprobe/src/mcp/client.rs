@@ -1,6 +1,9 @@
 //! The client side of the refresh service, used by `hxprobe mcp`: make
 //! sure a service answers for the cache directory (start one through a
-//! [`Starter`], replace an older one), then send the request.
+//! [`Starter`], replace an older one), then send the request. On macOS
+//! `hxprobe mcp` starts it through the launch agent
+//! (`launchd::LaunchdStarter`), elsewhere as a detached child
+//! ([`SpawnStarter`]).
 //!
 //! A client never takes, creates or removes `service.lock`; it learns that
 //! an old service is gone from its pid ([`proto::pid_gone`]).

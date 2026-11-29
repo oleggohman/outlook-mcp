@@ -888,7 +888,10 @@ usage:
                                      rebuilds of a changed store) to 900; the
                                      cache is built by the service of the cache
                                      directory, started when none runs (with
-                                     --refresh-secs and --idle-secs); with
+                                     --refresh-secs and --idle-secs), on macOS
+                                     through a launch agent in
+                                     ~/Library/LaunchAgents that the server
+                                     installs and repairs itself; with
                                      --no-service or HXPROBE_SERVICE=0 the
                                      server builds it itself
   hxprobe service [--store <file>] [--cache-dir <dir>] [--refresh-secs <n>]
@@ -951,8 +954,17 @@ fn parse_mcp_options(args: &[String]) -> Result<McpOptions, String> {
 ///
 /// Service mode (the default): the refresh service of the cache directory
 /// builds the cache; it is started from this program's own file when none
-/// answers. Fallback mode, where this process builds the cache itself:
-/// `--no-service`, `HXPROBE_SERVICE=0`, or a socket path that does not fit.
+/// answers: on macOS through the per-user launch agent of the cache
+/// directory, which the server installs and repairs itself, elsewhere as a
+/// detached child. Fallback mode, where this process builds the cache
+/// itself: `--no-service`, `HXPROBE_SERVICE=0`, a socket path that does not
+/// fit, or a launch agent that cannot be set up (`HOME` not set, a path
+/// that is not UTF-8).
+///
+/// Debug builds on macOS read two test hooks (see [`start_mode`]):
+/// `HXPROBE_TEST_START=spawn` starts a detached child,
+/// `HXPROBE_TEST_START=launchd` runs the program in
+/// `HXPROBE_TEST_LAUNCHCTL` instead of `/bin/launchctl`.
 fn cmd_mcp(args: &[String]) {
     use hxprobe::mcp::{cache, client, log, proto, rpc};
     use std::io::Write;
@@ -1033,16 +1045,31 @@ fn cmd_mcp(args: &[String]) {
     } else if env::var_os("HXPROBE_SERVICE").is_some_and(|v| v == "0") {
         Err("HXPROBE_SERVICE=0".to_string())
     } else {
-        client::service_program().and_then(|program| {
-            client::Client::new(
-                &cache_dir,
-                cache.store_path(),
-                program,
-                refresh_secs,
-                opts.idle_secs.unwrap_or(proto::DEFAULT_IDLE_SECS),
-            )
-            .map(|c| c.with_remedy(remedy.clone()))
-        })
+        // On macOS a bad test hook ends the server: it never falls back to
+        // another starter.
+        #[cfg(target_os = "macos")]
+        let mode = this_start_mode().unwrap_or_else(|e| fail(e));
+        client::service_program()
+            .and_then(|program| {
+                client::Client::new(
+                    &cache_dir,
+                    cache.store_path(),
+                    program,
+                    refresh_secs,
+                    opts.idle_secs.unwrap_or(proto::DEFAULT_IDLE_SECS),
+                )
+                .map(|c| c.with_remedy(remedy.clone()))
+            })
+            .and_then(|c| {
+                // A child of this process would get the Full Disk Access of
+                // the app that runs it, not the grant of the program.
+                #[cfg(target_os = "macos")]
+                if let StartMode::Launchd(launchctl) = mode {
+                    return launchd_starter(&cache_dir, launchctl)
+                        .map(|s| c.with_starter(Box::new(s)));
+                }
+                Ok(c)
+            })
     };
     match service {
         Ok(c) => {
@@ -1163,6 +1190,91 @@ fn parse_service_options(args: &[String]) -> Result<ServiceOptions, String> {
 /// else `~/Library/Caches/hxprobe-mcp`; `None` without `HOME`.
 fn cache_dir_or_default(given: Option<PathBuf>) -> Option<PathBuf> {
     given.or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join("Library/Caches/hxprobe-mcp")))
+}
+
+/// How `hxprobe mcp` starts the refresh service on macOS.
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+enum StartMode {
+    /// As a detached child (`SpawnStarter`): tests only.
+    Spawn,
+    /// Through the launch agent, with this `launchctl` program.
+    Launchd(PathBuf),
+}
+
+/// The start mode from the test hooks `HXPROBE_TEST_START` (`test_start`)
+/// and `HXPROBE_TEST_LAUNCHCTL` (`test_launchctl`), which only a debug
+/// build reads; a release build passes `None` for both. Without a value:
+/// the launch agent through `/bin/launchctl`. `launchd` needs a
+/// `launchctl` program, so no test reaches the real one by leaving it out.
+#[cfg(target_os = "macos")]
+fn start_mode(
+    test_start: Option<&str>,
+    test_launchctl: Option<PathBuf>,
+) -> Result<StartMode, String> {
+    use hxprobe::mcp::launchd;
+    let program = test_launchctl.filter(|p| !p.as_os_str().is_empty());
+    match test_start {
+        None => Ok(StartMode::Launchd(
+            program.unwrap_or_else(|| PathBuf::from(launchd::PROGRAM)),
+        )),
+        Some("spawn") => Ok(StartMode::Spawn),
+        Some("launchd") => program
+            .map(StartMode::Launchd)
+            .ok_or_else(|| "HXPROBE_TEST_START=launchd needs HXPROBE_TEST_LAUNCHCTL".to_string()),
+        Some(other) => Err(format!(
+            "HXPROBE_TEST_START: {other:?} is neither \"spawn\" nor \"launchd\""
+        )),
+    }
+}
+
+/// The start mode of this process: [`start_mode`] of the test hooks in a
+/// debug build, of nothing in a release build.
+#[cfg(target_os = "macos")]
+fn this_start_mode() -> Result<StartMode, String> {
+    #[cfg(debug_assertions)]
+    return start_mode(
+        env::var("HXPROBE_TEST_START").ok().as_deref(),
+        env::var_os("HXPROBE_TEST_LAUNCHCTL").map(PathBuf::from),
+    );
+    #[cfg(not(debug_assertions))]
+    return start_mode(None, None);
+}
+
+/// The label of the launch agent of `cache_dir`, made absolute first, as
+/// [`hxprobe::mcp::launchd::label`] needs; the default cache directory has
+/// the unhashed label.
+#[cfg(target_os = "macos")]
+fn agent_label(cache_dir: &Path) -> Result<String, String> {
+    let dir =
+        std::path::absolute(cache_dir).map_err(|e| format!("{}: {e}", cache_dir.display()))?;
+    let default = cache_dir_or_default(None).and_then(|d| std::path::absolute(d).ok());
+    Ok(hxprobe::mcp::launchd::label(&dir, default.as_deref()))
+}
+
+/// A starter of the launch agent of `cache_dir` run through `launchctl`:
+/// the plist under `$HOME/Library/LaunchAgents`, the domain of this user.
+#[cfg(target_os = "macos")]
+fn launchd_starter(
+    cache_dir: &Path,
+    launchctl: PathBuf,
+) -> Result<hxprobe::mcp::launchd::LaunchdStarter, String> {
+    use hxprobe::mcp::launchd;
+    // The plist names the cache directory and its log as text.
+    if cache_dir.to_str().is_none() {
+        return Err(format!("{} is not UTF-8", cache_dir.display()));
+    }
+    let home = env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or("HOME is not set; the launch agent has no place")?;
+    // SAFETY: getuid() has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    Ok(launchd::LaunchdStarter::new(
+        agent_label(cache_dir)?,
+        PathBuf::from(home),
+        uid,
+        Box::new(launchd::SystemLaunchctl::new(launchctl)),
+    ))
 }
 
 /// `hxprobe service --status` and `--stop`: messages on stderr, the
@@ -1655,5 +1767,70 @@ mod tests {
         tmp.commit(out, true).unwrap();
         assert_eq!(std::fs::read(out).unwrap(), b"new export");
         assert_eq!(d.files(), ["out.db"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn start_mode_without_a_value_is_launchd_with_the_system_launchctl() {
+        assert_eq!(
+            start_mode(None, None),
+            Ok(StartMode::Launchd(PathBuf::from(
+                hxprobe::mcp::launchd::PROGRAM
+            )))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn start_mode_spawn_is_spawn() {
+        assert_eq!(start_mode(Some("spawn"), None), Ok(StartMode::Spawn));
+        assert_eq!(
+            start_mode(Some("spawn"), Some(PathBuf::from("/stub"))),
+            Ok(StartMode::Spawn)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn start_mode_launchd_with_a_program_uses_that_program() {
+        assert_eq!(
+            start_mode(Some("launchd"), Some(PathBuf::from("/stub/launchctl"))),
+            Ok(StartMode::Launchd(PathBuf::from("/stub/launchctl")))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn start_mode_launchd_without_a_program_is_an_error() {
+        let e = start_mode(Some("launchd"), None).unwrap_err();
+        assert!(e.contains("HXPROBE_TEST_LAUNCHCTL"), "{e}");
+        let e = start_mode(Some("launchd"), Some(PathBuf::new())).unwrap_err();
+        assert!(e.contains("HXPROBE_TEST_LAUNCHCTL"), "{e}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn start_mode_unknown_value_is_an_error() {
+        let e = start_mode(Some("child"), None).unwrap_err();
+        assert!(
+            e.contains("HXPROBE_TEST_START") && e.contains("\"child\""),
+            "{e}"
+        );
+        assert!(start_mode(Some(""), Some(PathBuf::from("/stub"))).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn agent_label_makes_a_relative_cache_dir_absolute() {
+        use hxprobe::mcp::launchd;
+        let default = cache_dir_or_default(None).map(|d| std::path::absolute(d).unwrap());
+        let abs = env::current_dir().unwrap().join("rel-cache");
+        let want = launchd::label(&abs, default.as_deref());
+        assert_eq!(agent_label(Path::new("rel-cache")), Ok(want.clone()));
+        assert_eq!(agent_label(&abs), Ok(want.clone()));
+        assert_ne!(want, launchd::LABEL);
+        if let Some(default) = default {
+            assert_eq!(agent_label(&default), Ok(launchd::LABEL.to_string()));
+        }
     }
 }
