@@ -1397,14 +1397,17 @@ fn spawn_signal_thread(set: libc::sigset_t, stop: hxprobe::mcp::service::Stop) {
     }
 }
 
+/// Exit status of a Rust program whose main thread panicked.
+const EXIT_PANIC: i32 = 101;
+
 /// `hxprobe service`: build and refresh the MCP cache of one directory for
 /// the MCP servers that use it, until idle, a `shutdown` request, a signal,
 /// or the removal of its socket. Exit status 0 then; 1 when it cannot
 /// start, 2 on a usage error, 75 when another service holds the
 /// directory's `service.lock`, 77 when the store (or the default profile
-/// directory) cannot be examined or read for lack of permission. A status
-/// other than 0 is also written to `<cache dir>/service.exit` when that
-/// directory exists. With `--status` or `--stop`, see
+/// directory) cannot be examined or read for lack of permission, 101 after
+/// a panic. A status other than 0 is also written to
+/// `<cache dir>/service.exit` when that directory exists. With `--status` or `--stop`, see
 /// [`cmd_service_client`].
 fn cmd_service(args: &[String]) {
     use hxprobe::mcp::service::{self, CacheBackend, Core, InstanceLock, LockError, Stop};
@@ -1420,19 +1423,28 @@ fn cmd_service(args: &[String]) {
         cmd_service_client(opts.action, opts.cache_dir);
     }
     mcp::set_log_style(mcp::LogStyle::Service);
-    // A panic message could hold mail content: print only where it happened.
-    std::panic::set_hook(Box::new(|info| match info.location() {
-        Some(l) => log(&format!("internal error at {}:{}", l.file(), l.line())),
-        None => log("internal error"),
-    }));
-    // SAFETY: umask() has no preconditions and cannot fail.
-    unsafe { libc::umask(0o077) };
-    let signals = block_stop_signals();
     // Every exit with a status other than 0 leaves `service.exit` for a
     // starter that cannot see the status (launchd). The directory is
     // only looked up here, never created: without it there is no record.
     let record_dir =
         cache_dir_or_default(opts.cache_dir.clone()).and_then(|d| std::path::absolute(d).ok());
+    // A panic message could hold mail content: print only where it happened.
+    // Only a panic of this thread ends the process (status 101), so only
+    // that one is recorded: a build that panics is a failed build.
+    let (panic_dir, main_thread) = (record_dir.clone(), std::thread::current().id());
+    std::panic::set_hook(Box::new(move |info| {
+        match info.location() {
+            Some(l) => log(&format!("internal error at {}:{}", l.file(), l.line())),
+            None => log("internal error"),
+        }
+        if let (Some(d), true) = (&panic_dir, std::thread::current().id() == main_thread) {
+            // Best effort, as for every other exit.
+            let _ = service::write_exit_record(d, std::process::id(), EXIT_PANIC);
+        }
+    }));
+    // SAFETY: umask() has no preconditions and cannot fail.
+    unsafe { libc::umask(0o077) };
+    let signals = block_stop_signals();
     let exit_with = |status: i32| -> ! {
         if let Some(d) = &record_dir {
             // Best effort: a missing directory means no record.
@@ -1532,6 +1544,14 @@ fn cmd_service(args: &[String]) {
     let socket = service::SocketFile::of(&listener)
         .unwrap_or_else(|e| fail(format!("{}: {e}", sock.display())));
     log(&format!("listening on {}", sock.display()));
+    // A test aid, not in a release build: a panic of this thread, which
+    // ends the service, or of another one, which does not.
+    #[cfg(debug_assertions)]
+    match env::var("HXPROBE_TEST_PANIC").ok().as_deref() {
+        Some("main") => panic!("test panic"),
+        Some(_) => drop(std::thread::spawn(|| panic!("test panic")).join()),
+        None => {}
+    }
 
     let stop = Stop::new();
     spawn_signal_thread(signals, stop.clone());

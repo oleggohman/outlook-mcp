@@ -464,6 +464,31 @@ fn a_service_that_exits_0_leaves_no_exit_record() {
 }
 
 #[test]
+fn a_panic_that_ends_the_service_leaves_an_exit_record() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    let mut svc = spawn_service(&d, &[], &[("HXPROBE_TEST_PANIC", "main")]);
+    assert_eq!(svc.exit(Duration::from_secs(5)).code(), Some(101));
+    assert_eq!(exit_record(&d), Some(format!("{} 101\n", svc.pid())));
+}
+
+#[test]
+fn a_panic_that_does_not_end_the_service_leaves_no_exit_record() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    let svc = spawn_service(&d, &[], &[("HXPROBE_TEST_PANIC", "thread")]);
+    let v = answering(&d);
+    assert_eq!(v["pid"], svc.pid());
+    assert_eq!(exit_record(&d), None);
+}
+
+#[test]
 fn usage_errors_exit_2() {
     let _s = serial();
     // `spawn_service` always passes `--store`, which `--status`, `--stop`
