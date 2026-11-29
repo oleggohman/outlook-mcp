@@ -137,6 +137,25 @@ pub struct AgentView {
     pub last_exit_code: Option<i32>,
 }
 
+/// `service.lock` as `store_status` shows it. The service never removes
+/// the file, so after it exited the lock names a dead pid (`stale`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockView {
+    pub pid: u32,
+    pub version: String,
+    /// The process `pid` is gone (see [`pid_gone`]).
+    pub stale: bool,
+}
+
+/// How the service is started and who holds its lock, for `store_status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartView {
+    /// `None` when the service is not started through a launch agent.
+    pub launch_agent: Option<AgentView>,
+    /// `None` without a readable `service.lock`.
+    pub lock: Option<LockView>,
+}
+
 /// The status reply of the service (to `status`, `touch` and `refresh`).
 /// Only `ok`, `version` and `pid` are required when parsing; every other
 /// key may be missing (a service of another version).
@@ -588,6 +607,11 @@ pub trait Refresher: std::fmt::Debug {
     /// The store path was resolved (see [`crate::mcp::cache::Cache`]):
     /// from now on the service is started with `store` and must report it.
     fn set_store(&mut self, _store: &Path) {}
+    /// The launch agent and the lock of the service, for `store_status`;
+    /// `None` when there is nothing to show. Starts nothing.
+    fn start_view(&mut self) -> Option<StartView> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -152,8 +152,8 @@ pub const TOOLS: &[Tool] = &[
         description: concat!(
             "State of the local mail cache: store path, build time, whether the store changed \
              since, counts of messages, folders, people and events, and the background refresh \
-             service (running, building a new cache, last error). Answered at once; a rebuild \
-             runs in the background.",
+             service (running, building a new cache, last error, its launch agent and lock). \
+             Answered at once; a rebuild runs in the background.",
             untrusted!()
         ),
         params: &[],
@@ -689,6 +689,7 @@ fn store_status(cache: &mut Cache, now: i64) -> Result<Value, ToolError> {
         Err(_) => None,
     };
     let [messages, folders, people, events] = counts.unwrap_or_default();
+    let start = cache.start_view().unwrap_or_default();
     let st = cache.status();
     let meta_int = |k: &str| st.meta.and_then(|m| m.int(k)).unwrap_or(0);
     Ok(json!({
@@ -714,6 +715,19 @@ fn store_status(cache: &mut Cache, now: i64) -> Result<Value, ToolError> {
             "version": s.version,
             "pid": s.pid,
             "last_error": s.last_error,
+            // Fixed words and numbers only (see `proto::AgentView`).
+            "launch_agent": start.launch_agent.as_ref().map(|a| json!({
+                "label": a.label,
+                "plist": a.plist,
+                "state": a.state,
+                "pid": a.pid,
+                "last_exit_code": a.last_exit_code,
+            })),
+            "lock": start.lock.as_ref().map(|l| json!({
+                "pid": l.pid,
+                "version": l.version,
+                "stale": l.stale,
+            })),
         })),
     }))
 }
@@ -1783,7 +1797,8 @@ mod tests {
         assert_eq!(
             s["service"],
             json!({"running": true, "building": false,
-                   "version": crate::mcp::proto::VERSION, "pid": 4242, "last_error": null})
+                   "version": crate::mcp::proto::VERSION, "pid": 4242, "last_error": null,
+                   "launch_agent": null, "lock": null})
         );
         assert_eq!(s["messages"], 4);
         assert_eq!(s["folders"], 2);
@@ -1818,10 +1833,79 @@ mod tests {
         assert_eq!(
             s["service"],
             json!({"running": false, "building": false, "version": null, "pid": null,
-                   "last_error": why})
+                   "last_error": why, "launch_agent": null, "lock": null})
         );
         assert_eq!(s["last_error"], why);
         assert_eq!(s["messages"], 4);
+    }
+
+    #[test]
+    fn store_status_shows_the_launch_agent_and_the_lock() {
+        use crate::mcp::proto::{AgentView, LockView, StartView};
+        let fake = FakeRefresher::new(Ok(fake_status(Some(NOW_I))));
+        fake.script().start_view = Some(StartView {
+            launch_agent: Some(AgentView {
+                label: "io.github.oleggohman.hxprobe.service".into(),
+                plist: "current",
+                state: "running",
+                pid: Some(4242),
+                last_exit_code: Some(77),
+            }),
+            lock: Some(LockView {
+                pid: 4242,
+                version: "0.4.0".into(),
+                stale: false,
+            }),
+        });
+        let mut f = served(&fake);
+        let s = f.ok("store_status", json!({}));
+        assert_eq!(
+            s["service"]["launch_agent"],
+            json!({"label": "io.github.oleggohman.hxprobe.service", "plist": "current",
+                   "state": "running", "pid": 4242, "last_exit_code": 77})
+        );
+        assert_eq!(
+            s["service"]["lock"],
+            json!({"pid": 4242, "version": "0.4.0", "stale": false})
+        );
+        // Asked once per call of the tool.
+        assert_eq!(fake.script().start_views, 1);
+
+        // Neither printed nor known; a stale lock.
+        fake.script().start_view = Some(StartView {
+            launch_agent: Some(AgentView {
+                label: "l".into(),
+                plist: "missing",
+                state: "not installed",
+                pid: None,
+                last_exit_code: None,
+            }),
+            lock: Some(LockView {
+                pid: 99,
+                version: "0.3.2".into(),
+                stale: true,
+            }),
+        });
+        let s = f.ok("store_status", json!({}));
+        assert_eq!(
+            s["service"]["launch_agent"],
+            json!({"label": "l", "plist": "missing", "state": "not installed",
+                   "pid": null, "last_exit_code": null})
+        );
+        assert_eq!(
+            s["service"]["lock"],
+            json!({"pid": 99, "version": "0.3.2", "stale": true})
+        );
+        assert_eq!(fake.script().start_views, 2);
+
+        // A view without an agent or a lock.
+        fake.script().start_view = Some(StartView::default());
+        let s = f.ok("store_status", json!({}));
+        assert_eq!(s["service"]["launch_agent"], Value::Null);
+        assert_eq!(s["service"]["lock"], Value::Null);
+        // Other tools never ask.
+        f.ok("list_folders", json!({}));
+        assert_eq!(fake.script().start_views, 3);
     }
 
     /// Each mail tool with arguments it accepts.

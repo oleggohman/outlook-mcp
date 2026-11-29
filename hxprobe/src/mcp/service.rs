@@ -1096,7 +1096,7 @@ pub fn stop_command(dir: &Path) -> Result<String, String> {
 /// `service.lock` and how to end that process.
 fn not_stopped(dir: &Path, why: &str) -> String {
     let path = dir.join(proto::LOCK_NAME);
-    match lock_pid(&path) {
+    match lock_view(dir).map(|l| l.pid) {
         Some(pid) => format!(
             "the refresh service (pid {pid}, from {}) did not stop: {why}; end it with `kill {pid}`",
             path.display()
@@ -1108,17 +1108,39 @@ fn not_stopped(dir: &Path, why: &str) -> String {
     }
 }
 
-/// The pid written in `service.lock` at `path`; read only, never locked.
-fn lock_pid(path: &Path) -> Option<u32> {
-    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+/// `service.lock` in `dir` (`<pid> <version>\n`, see
+/// [`InstanceLock::acquire`]); `None` when there is none, or it is not a
+/// regular file, or it cannot be parsed. Opened read-only and never locked:
+/// a client never takes the lock.
+pub fn lock_view(dir: &Path) -> Option<proto::LockView> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        // Non-blocking: a FIFO at the path must not hang the reader.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(proto::LOCK_NAME))
+        .ok()?;
+    if !f.metadata().ok()?.is_file() {
         return None;
     }
-    std::fs::read_to_string(path)
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+    let mut text = String::new();
+    // A record is a few bytes; more is no record.
+    (&mut f).take(64).read_to_string(&mut text).ok()?;
+    let mut words = text.strip_suffix('\n')?.split(' ');
+    let pid = words.next()?.parse::<u32>().ok().filter(|p| *p > 0)?;
+    // Shown in `store_status`: only the characters of a version.
+    let version = words
+        .next()
+        .filter(|v| {
+            !v.is_empty()
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        })?
+        .to_string();
+    words.next().is_none().then(|| proto::LockView {
+        pid,
+        version,
+        stale: proto::pid_gone(pid),
+    })
 }
 
 /// Write the exit record `<dir>/service.exit`: `<pid> <status>\n`, mode
@@ -2442,5 +2464,100 @@ pub(crate) mod tests {
         assert_eq!(read_exit_record(&t.0), None);
         remove_exit_record(&t.0).unwrap();
         remove_exit_record(&t.0.join("missing")).unwrap();
+    }
+
+    // --- lock view ---
+
+    #[test]
+    fn lock_view_without_a_file_is_none() {
+        let t = TestDir::new();
+        assert_eq!(lock_view(&t.0), None);
+        assert_eq!(lock_view(&t.0.join("missing")), None);
+    }
+
+    #[test]
+    fn lock_view_of_a_live_holder_is_not_stale_and_never_locks() {
+        let t = TestDir::new();
+        let held = InstanceLock::acquire(&t.0).unwrap();
+        let path = t.0.join(LOCK_NAME);
+        // Read-only for its owner: a view that opened it for writing fails.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            lock_view(&t.0),
+            Some(proto::LockView {
+                pid: std::process::id(),
+                version: VERSION.into(),
+                stale: false,
+            })
+        );
+        // Not blocked by the lock held, as a view that tried to lock it
+        // would be.
+        assert!(started.elapsed() < Duration::from_millis(200));
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (after.mtime(), after.mtime_nsec(), after.len()),
+            (before.mtime(), before.mtime_nsec(), before.len())
+        );
+        // No lock of the view outlives it: once the holder lets go, the
+        // lock is free at once.
+        drop(held);
+        let f = std::fs::File::open(&path).unwrap();
+        // SAFETY: flock() on a descriptor owned by `f` for the whole call.
+        assert_eq!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+    }
+
+    #[test]
+    fn lock_view_of_a_gone_holder_is_stale() {
+        let t = TestDir::new();
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        std::fs::write(t.0.join(LOCK_NAME), format!("{pid} 0.3.2\n")).unwrap();
+        assert_eq!(
+            lock_view(&t.0),
+            Some(proto::LockView {
+                pid,
+                version: "0.3.2".into(),
+                stale: true,
+            })
+        );
+    }
+
+    #[test]
+    fn lock_view_of_a_symbolic_link_or_a_garbled_file_is_none() {
+        let t = TestDir::new();
+        let path = t.0.join(LOCK_NAME);
+        let target = t.0.join("target");
+        std::fs::write(&target, format!("{} {VERSION}\n", std::process::id())).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(lock_view(&t.0), None);
+        std::fs::remove_file(&path).unwrap();
+        let long = format!("1 {}\n", "9".repeat(80));
+        for text in [
+            "",
+            "\n",
+            "12",
+            "12\n",
+            "12 \n",
+            "x 0.4.0\n",
+            "0 0.4.0\n",
+            "-1 0.4.0\n",
+            "12 0.4.0 extra\n",
+            "12 0.4.0",
+            "12 0.4\u{1b}[0m\n",
+            "12 \"0.4.0\"\n",
+            long.as_str(),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(lock_view(&t.0), None, "{text:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(lock_view(&t.0), None);
     }
 }

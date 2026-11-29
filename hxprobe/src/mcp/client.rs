@@ -505,6 +505,16 @@ impl proto::Refresher for Client {
     fn set_store(&mut self, store: &Path) {
         self.store = store.to_path_buf();
     }
+
+    /// The launch agent of the starter (one `launchctl print` under
+    /// launchd) and `service.lock`, read without locking it.
+    fn start_view(&mut self) -> Option<proto::StartView> {
+        let spec = self.spec();
+        Some(proto::StartView {
+            launch_agent: self.starter.view(&spec),
+            lock: service::lock_view(&self.dir),
+        })
+    }
 }
 
 /// The program to start the service from: this program's own file.
@@ -2302,6 +2312,29 @@ mod tests {
         assert!(e.contains("too long"), "{e}");
     }
 
+    #[test]
+    fn start_view_shows_the_lock_and_no_agent_with_the_spawn_starter() {
+        let t = TestDir::new();
+        let mut c = t.client(t.script("svc", "exit 3"));
+        let view = |c: &mut Client| proto::Refresher::start_view(c).unwrap();
+        assert_eq!(view(&mut c), proto::StartView::default());
+        let pid = gone_pid();
+        std::fs::write(t.cache().join(proto::LOCK_NAME), format!("{pid} 0.3.2\n")).unwrap();
+        assert_eq!(
+            view(&mut c),
+            proto::StartView {
+                launch_agent: None,
+                lock: Some(proto::LockView {
+                    pid,
+                    version: "0.3.2".into(),
+                    stale: true,
+                }),
+            }
+        );
+        // Looking starts nothing.
+        assert_eq!(t.runs(), 0);
+    }
+
     /// A [`Client`] over [`LaunchdStarter`](crate::mcp::launchd::LaunchdStarter)
     /// and a [`FakeLaunchctl`](crate::testutil::FakeLaunchctl) whose
     /// `kickstart` plays what launchd would do.
@@ -2736,6 +2769,46 @@ mod tests {
             assert!(errors[3].contains("did not start"), "{errors:?}");
             // A start never asks `print`.
             assert!(calls.iter().all(|c| c[0] != "print"), "{calls:?}");
+        }
+
+        #[test]
+        fn start_view_shows_the_agent_and_the_lock_and_nothing_of_print() {
+            const MARKER: &str = "MARKER-5c1d-secret";
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let out = format!(
+                "gui/501/l = {{\n\tstate = running\n\tpid = 4242\n\t\
+                 last exit code = 77\n\tenvironment = {{\n\t\tTOKEN => {MARKER}\n\t}}\n}}\n"
+            );
+            fake.answer("print", vec![Ok(fake_ran(0, &out, MARKER))]);
+            let mut c = client_over(&t, starter(&t, &fake));
+            std::fs::write(
+                t.cache().join(proto::LOCK_NAME),
+                format!("{} {}\n", std::process::id(), proto::VERSION),
+            )
+            .unwrap();
+            let v = proto::Refresher::start_view(&mut c).unwrap();
+            assert_eq!(
+                v,
+                proto::StartView {
+                    launch_agent: Some(proto::AgentView {
+                        label: "l".into(),
+                        plist: "missing",
+                        state: "running",
+                        pid: Some(4242),
+                        last_exit_code: Some(77),
+                    }),
+                    lock: Some(proto::LockView {
+                        pid: std::process::id(),
+                        version: proto::VERSION.into(),
+                        stale: false,
+                    }),
+                }
+            );
+            assert!(!format!("{v:?}").contains(MARKER), "{v:?}");
+            // One `print`, nothing started.
+            assert_eq!(verbs(&fake), ["print"]);
+            assert_eq!(t.runs(), 0);
         }
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::block::{crc32, HEADER, MAGIC};
 use crate::item::{self, TICKS_PER_SECOND, UNIX_EPOCH_TICKS};
-use crate::mcp::proto::{Refresher, ServiceStatus};
+use crate::mcp::proto::{Refresher, ServiceStatus, StartView};
 use crate::props::PropValue;
 use crate::props_gen::TYPES;
 use crate::value::{ObjRef, COLLECTION_REF_TYPE, ENTRY_VERSION, MIN_ENTRY_LEN};
@@ -729,6 +729,10 @@ pub struct FakeScript {
     pub statuses: usize,
     pub refreshes: usize,
     pub action: Option<FakeAction>,
+    /// Answer to `start_view`.
+    pub start_view: Option<StartView>,
+    /// How often `start_view` was asked.
+    pub start_views: usize,
 }
 
 /// A refresh service played in process: scripted replies, counted
@@ -766,6 +770,8 @@ impl FakeRefresher {
             statuses: 0,
             refreshes: 0,
             action: None,
+            start_view: None,
+            start_views: 0,
         })))
     }
 
@@ -818,6 +824,12 @@ impl Refresher for FakeRefresher {
 
     fn refresh(&mut self, _now: i64) -> Result<ServiceStatus, String> {
         self.answer(FakeOp::Refresh)
+    }
+
+    fn start_view(&mut self) -> Option<StartView> {
+        let mut s = self.script();
+        s.start_views += 1;
+        s.start_view.clone()
     }
 }
 

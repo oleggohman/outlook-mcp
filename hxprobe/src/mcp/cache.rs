@@ -649,6 +649,12 @@ impl Cache {
         reply.map(drop)
     }
 
+    /// In service mode the launch agent and the lock of the service (see
+    /// [`Refresher::start_view`]); `None` without a refresher.
+    pub fn start_view(&mut self) -> Option<proto::StartView> {
+        self.refresher.as_mut()?.start_view()
+    }
+
     /// The state of the cache; checks the live store's size and time. In
     /// service mode `last_error` and `last_attempt_unix` are the service's.
     pub fn status(&self) -> Status<'_> {
