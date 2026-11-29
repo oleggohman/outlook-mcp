@@ -631,7 +631,8 @@ status 2.
    `--cache-dir` to both commands. `--uninstall` resolves the directory
    as the server does before it derives the label of the agent, so a
    relative path, a trailing slash or a path through a symbolic link names
-   the same agent, also when the directory is already gone.
+   the same agent. When the directory is already gone, spell the removed
+   part as the server got it (same case, no symbolic link in it).
 
    Run `--uninstall` as the user who used the server: it looks for the
    plist in that user's home (`$HOME`) and unloads the job from that

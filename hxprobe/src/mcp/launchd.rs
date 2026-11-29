@@ -31,8 +31,9 @@ pub const THROTTLE_SECS: u64 = 1;
 /// `dir` as [`label`] takes it, the same for every spelling of one
 /// directory: absolute, without `.`, `..` and a trailing slash, the links
 /// in it resolved. The longest part that exists is resolved by the file
-/// system and the rest appended, so a directory that is gone (as for
-/// `--uninstall` after its removal) keeps the path it had. An error is a
+/// system and the rest appended as given, so a directory that is gone (as
+/// for `--uninstall` after its removal) keeps the path it had when the
+/// removed part is spelled as it was (same case, no link). An error is a
 /// path that cannot be made absolute (an empty one).
 pub fn normal_dir(dir: &Path) -> std::io::Result<PathBuf> {
     use std::path::Component;
