@@ -821,6 +821,129 @@ impl Refresher for FakeRefresher {
     }
 }
 
+/// A finished `launchctl` run with exit status `code`.
+#[cfg(target_os = "macos")]
+pub fn fake_ran(code: i32, stdout: &str, stderr: &str) -> crate::mcp::launchd::Ran {
+    crate::mcp::launchd::Ran {
+        code: Some(code),
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+        timed_out: false,
+    }
+}
+
+/// A `launchctl` run killed at its timeout.
+#[cfg(target_os = "macos")]
+pub fn fake_timed_out() -> crate::mcp::launchd::Ran {
+    crate::mcp::launchd::Ran {
+        timed_out: true,
+        ..Default::default()
+    }
+}
+
+/// Run by a [`FakeLaunchctl`] on a call of its verb, with the arguments;
+/// an answer it returns replaces the scripted one, which is then not used
+/// up.
+#[cfg(target_os = "macos")]
+pub type LaunchctlAction =
+    Box<dyn FnMut(&[String]) -> Option<Result<crate::mcp::launchd::Ran, String>> + Send>;
+
+/// What a [`FakeLaunchctl`] answers and what it was asked.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub struct LaunchctlScript {
+    /// Answers by verb (the first argument), one per call; the last one
+    /// repeats. A verb without answers exits 0 with no output.
+    pub answers: std::collections::HashMap<String, Vec<Result<crate::mcp::launchd::Ran, String>>>,
+    /// How many calls of each verb were answered.
+    pub used: std::collections::HashMap<String, usize>,
+    /// Every call in order: its arguments and its timeout.
+    pub calls: Vec<(Vec<String>, std::time::Duration)>,
+    pub actions: std::collections::HashMap<String, LaunchctlAction>,
+}
+
+/// A `launchctl` played in process: scripted answers by verb, recorded
+/// calls. Clones share the script, like [`FakeRefresher`].
+#[cfg(target_os = "macos")]
+#[derive(Clone, Default)]
+pub struct FakeLaunchctl(pub std::sync::Arc<std::sync::Mutex<LaunchctlScript>>);
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for FakeLaunchctl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FakeLaunchctl")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl FakeLaunchctl {
+    /// A `launchctl` on which every verb exits 0.
+    pub fn new() -> FakeLaunchctl {
+        FakeLaunchctl::default()
+    }
+
+    /// The script, locked.
+    pub fn script(&self) -> std::sync::MutexGuard<'_, LaunchctlScript> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Answer the next calls of `verb` with `list`, one per call, the last
+    /// one repeating; counts from the first of them.
+    pub fn answer(&self, verb: &str, list: Vec<Result<crate::mcp::launchd::Ran, String>>) {
+        let mut s = self.script();
+        s.answers.insert(verb.into(), list);
+        s.used.remove(verb);
+    }
+
+    /// Run `action` on every call of `verb`.
+    pub fn on(&self, verb: &str, action: LaunchctlAction) {
+        self.script().actions.insert(verb.into(), action);
+    }
+
+    /// The arguments of every call so far, in order.
+    pub fn calls(&self) -> Vec<Vec<String>> {
+        self.script().calls.iter().map(|(a, _)| a.clone()).collect()
+    }
+
+    /// The timeout of every call so far, in order.
+    pub fn timeouts(&self) -> Vec<std::time::Duration> {
+        self.script().calls.iter().map(|(_, t)| *t).collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::mcp::launchd::Launchctl for FakeLaunchctl {
+    fn run(
+        &mut self,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> Result<crate::mcp::launchd::Ran, String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let verb = args.first().cloned().unwrap_or_default();
+        let mut action = {
+            let mut s = self.script();
+            s.calls.push((args.clone(), timeout));
+            s.actions.remove(&verb)
+        };
+        // Run without the lock held, so the action may change the script.
+        let replaced = action.as_mut().and_then(|a| a(&args));
+        let mut s = self.script();
+        if let Some(a) = action {
+            s.actions.entry(verb.clone()).or_insert(a);
+        }
+        if let Some(r) = replaced {
+            return r;
+        }
+        let n = *s.used.get(&verb).unwrap_or(&0);
+        let answer = match s.answers.get(&verb) {
+            Some(list) if !list.is_empty() => list[n.min(list.len() - 1)].clone(),
+            _ => Ok(fake_ran(0, "", "")),
+        };
+        s.used.insert(verb, n + 1);
+        answer
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,5 +1021,110 @@ mod tests {
         let h = crate::header::check(&s).unwrap();
         assert!(h.known);
         assert_eq!(h.page_size, 4096);
+    }
+
+    #[cfg(target_os = "macos")]
+    mod fake_launchctl {
+        use super::super::*;
+        use crate::mcp::launchd::{Launchctl, Ran};
+        use std::time::Duration;
+
+        const T: Duration = Duration::from_secs(10);
+
+        #[test]
+        fn records_every_call_in_order_with_its_timeout() {
+            let fake = FakeLaunchctl::new();
+            let mut ctl = fake.clone();
+            ctl.run(&["kickstart", "gui/1/l"], Duration::from_secs(6))
+                .unwrap();
+            ctl.run(&["bootstrap", "gui/1", "/p.plist"], T).unwrap();
+            assert_eq!(
+                fake.calls(),
+                vec![
+                    vec!["kickstart".to_string(), "gui/1/l".into()],
+                    vec!["bootstrap".into(), "gui/1".into(), "/p.plist".into()],
+                ]
+            );
+            assert_eq!(fake.timeouts(), vec![Duration::from_secs(6), T]);
+        }
+
+        #[test]
+        fn an_unscripted_verb_exits_0() {
+            let mut fake = FakeLaunchctl::new();
+            assert_eq!(fake.run(&["print", "x"], T).unwrap(), fake_ran(0, "", ""));
+        }
+
+        #[test]
+        fn answers_by_verb_one_per_call_and_repeats_the_last() {
+            let fake = FakeLaunchctl::new();
+            fake.answer(
+                "kickstart",
+                vec![
+                    Ok(fake_ran(113, "", "Could not find service")),
+                    Ok(fake_ran(0, "ok", "")),
+                ],
+            );
+            fake.answer("bootstrap", vec![Ok(fake_timed_out())]);
+            fake.answer("print", vec![Err("/bin/launchctl: no such file".into())]);
+            let mut ctl = fake.clone();
+            let k1 = ctl.run(&["kickstart"], T).unwrap();
+            assert_eq!(
+                (k1.code, k1.stderr.as_str()),
+                (Some(113), "Could not find service")
+            );
+            let b = ctl.run(&["bootstrap"], T).unwrap();
+            assert!(b.timed_out && b.code.is_none(), "{b:?}");
+            assert_eq!(ctl.run(&["kickstart"], T).unwrap(), fake_ran(0, "ok", ""));
+            assert_eq!(ctl.run(&["kickstart"], T).unwrap(), fake_ran(0, "ok", ""));
+            assert_eq!(
+                ctl.run(&["print"], T).unwrap_err(),
+                "/bin/launchctl: no such file"
+            );
+        }
+
+        #[test]
+        fn runs_a_closure_on_a_verb() {
+            let fake = FakeLaunchctl::new();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let s = seen.clone();
+            let inner = fake.clone();
+            fake.on(
+                "bootout",
+                Box::new(move |args: &[String]| {
+                    s.lock().unwrap().push(args.to_vec());
+                    // The closure runs without the lock held.
+                    inner.answer("kickstart", vec![Ok(fake_ran(5, "", "busy"))]);
+                    Some(Ok(fake_ran(3, "", "")))
+                }),
+            );
+            fake.on("print", Box::new(|_: &[String]| None));
+            fake.answer("print", vec![Ok(fake_ran(113, "", ""))]);
+            let mut ctl = fake.clone();
+            assert_eq!(ctl.run(&["bootout", "gui/1/l"], T).unwrap().code, Some(3));
+            assert_eq!(ctl.run(&["kickstart"], T).unwrap().code, Some(5));
+            // A closure that returns nothing leaves the scripted answer.
+            assert_eq!(ctl.run(&["print"], T).unwrap().code, Some(113));
+            // It stays for the next call.
+            ctl.run(&["bootout", "again"], T).unwrap();
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![
+                    vec!["bootout".to_string(), "gui/1/l".into()],
+                    vec!["bootout".into(), "again".into()],
+                ]
+            );
+            assert_eq!(fake.calls().len(), 4);
+        }
+
+        #[test]
+        fn clones_share_the_state() {
+            let a = FakeLaunchctl::new();
+            let mut b = a.clone();
+            a.answer("kickstart", vec![Ok(fake_ran(1, "", ""))]);
+            assert_eq!(b.run(&["kickstart"], T).unwrap().code, Some(1));
+            assert_eq!(a.calls(), vec![vec!["kickstart".to_string()]]);
+            let _: &dyn Launchctl = &b;
+            let _ = Ran::default();
+        }
     }
 }

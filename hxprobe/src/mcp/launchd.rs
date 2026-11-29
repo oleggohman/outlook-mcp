@@ -7,8 +7,16 @@
 //! and compared as text; nothing parses a plist.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::mcp::client;
 
 /// Label of the agent for the default cache directory; the label of any
 /// other directory is this, a dot and a hash of the directory.
@@ -89,9 +97,151 @@ fn xml(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// The `launchctl` the client runs, by absolute path.
+pub const PROGRAM: &str = "/bin/launchctl";
+
+/// Most bytes kept of the stdout and of the stderr of one run.
+const MAX_OUTPUT: u64 = 1 << 20;
+
+/// How long the output of a run that has ended is still read: what it
+/// wrote is in the pipe by then, so this only bounds the wait for an end
+/// of file that a process it left behind would hold off.
+const DRAIN: Duration = Duration::from_millis(100);
+
+/// How often the exit of a running `launchctl` is checked.
+const POLL: Duration = Duration::from_millis(5);
+
+/// What one run of `launchctl` gave.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ran {
+    /// The exit status; `None` when it was killed (by a signal or at its
+    /// timeout).
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    /// It ran past its timeout and was killed. Not a failure of the
+    /// command: a `kickstart` that was cut off still spawns the job.
+    pub timed_out: bool,
+}
+
+/// Runs `launchctl` with `args`, killing it after `timeout`. An error is
+/// a `launchctl` that could not be started.
+pub trait Launchctl: std::fmt::Debug + Send {
+    fn run(&mut self, args: &[&str], timeout: Duration) -> Result<Ran, String>;
+}
+
+/// The real `launchctl` (or a stand-in program in tests).
+#[derive(Debug, Clone)]
+pub struct SystemLaunchctl {
+    program: PathBuf,
+}
+
+impl Default for SystemLaunchctl {
+    fn default() -> SystemLaunchctl {
+        SystemLaunchctl::new(PathBuf::from(PROGRAM))
+    }
+}
+
+impl SystemLaunchctl {
+    pub fn new(program: PathBuf) -> SystemLaunchctl {
+        SystemLaunchctl { program }
+    }
+
+    /// The program it runs.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+}
+
+impl Launchctl for SystemLaunchctl {
+    /// Run the program in a process group of its own, stdin null, with no
+    /// descriptor beyond its standard three ([`client::inherit_only_std`]);
+    /// past `timeout` the group is killed. Its output is read until it has
+    /// exited or was killed, not until the pipes close: a process it left
+    /// behind may keep them open.
+    fn run(&mut self, args: &[&str], timeout: Duration) -> Result<Ran, String> {
+        let started = Instant::now();
+        let mut cmd = Command::new(&self.program);
+        cmd.args(args)
+            .current_dir("/")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        client::inherit_only_std(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("{}: {e}", self.program.display()))?;
+        let pid = child.id();
+        let (tx, rx) = mpsc::channel();
+        let out = child.stdout.take().map(|s| collect(s, tx.clone()));
+        let err = child.stderr.take().map(|s| collect(s, tx));
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if started.elapsed() < timeout => thread::sleep(POLL),
+                _ => {
+                    stop(&mut child, pid);
+                    break None;
+                }
+            }
+        };
+        // Each reader reports its end of file; wait a moment for both.
+        let drained = Instant::now() + DRAIN;
+        for _ in 0..2 {
+            let left = drained.saturating_duration_since(Instant::now());
+            if rx.recv_timeout(left).is_err() {
+                break;
+            }
+        }
+        Ok(Ran {
+            code: status.and_then(|s| s.code()),
+            stdout: out.map(text).unwrap_or_default(),
+            stderr: err.map(text).unwrap_or_default(),
+            timed_out: status.is_none(),
+        })
+    }
+}
+
+/// Read `pipe` into a shared buffer on a thread of its own, which sends on
+/// `done` at the end of file. The thread is never joined: a process that
+/// holds the pipe open past the run ends it when it exits.
+fn collect(pipe: impl Read + Send + 'static, done: mpsc::Sender<()>) -> Arc<Mutex<Vec<u8>>> {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let shared = buf.clone();
+    thread::spawn(move || {
+        let mut pipe = pipe.take(MAX_OUTPUT);
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(&chunk[..n]);
+        }
+        let _ = done.send(());
+    });
+    buf
+}
+
+/// The text read so far into `buf`.
+fn text(buf: Arc<Mutex<Vec<u8>>>) -> String {
+    String::from_utf8_lossy(&buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+}
+
+/// Kill the group of the child `pid`, not yet reaped (so the id cannot have
+/// been reused), then reap it.
+fn stop(child: &mut Child, pid: u32) {
+    if !client::kill_group(pid) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
@@ -254,5 +404,126 @@ mod tests {
     fn plist_is_reproducible() {
         let make = || plist(LABEL, Path::new("/p"), &args(&["a", "b"]), Path::new("/l")).unwrap();
         assert_eq!(make().into_bytes(), make().into_bytes());
+    }
+
+    /// A temporary directory for stub programs, removed when dropped.
+    struct StubDir(PathBuf);
+
+    impl StubDir {
+        fn new(name: &str) -> StubDir {
+            let dir =
+                std::env::temp_dir().join(format!("hxprobe-launchd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            StubDir(dir)
+        }
+    }
+
+    impl Drop for StubDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn system_launchctl_captures_status_and_output() {
+        let _p = crate::testutil::process_lock();
+        let t = StubDir::new("capture");
+        let stub = crate::testutil::stand_in(
+            &t.0,
+            "launchctl",
+            "echo \"out $1 $2\"; echo \"err line\" >&2; exit 7",
+        );
+        let ran = SystemLaunchctl::new(stub)
+            .run(&["kickstart", "gui/1/x"], LONG)
+            .unwrap();
+        assert_eq!(
+            ran,
+            Ran {
+                code: Some(7),
+                stdout: "out kickstart gui/1/x\n".into(),
+                stderr: "err line\n".into(),
+                timed_out: false,
+            }
+        );
+    }
+
+    #[test]
+    fn system_launchctl_that_cannot_run_names_its_path() {
+        let _p = crate::testutil::process_lock();
+        let t = StubDir::new("missing");
+        let missing = t.0.join("no-launchctl");
+        let err = SystemLaunchctl::new(missing.clone())
+            .run(&["print"], LONG)
+            .unwrap_err();
+        assert!(err.contains(missing.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn system_launchctl_kills_a_run_past_its_timeout() {
+        let _p = crate::testutil::process_lock();
+        let t = StubDir::new("timeout");
+        let stub = crate::testutil::stand_in(&t.0, "launchctl", "/bin/sleep \"$1\"; echo done");
+        let mut ctl = SystemLaunchctl::new(stub);
+        let started = Instant::now();
+        let ran = ctl.run(&["30"], Duration::from_millis(300)).unwrap();
+        assert!(ran.timed_out, "{ran:?}");
+        assert_eq!(ran.code, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The timeout is per call: the same program given more time ends.
+        let ran = ctl.run(&["0.2"], LONG).unwrap();
+        assert!(!ran.timed_out, "{ran:?}");
+        assert_eq!((ran.code, ran.stdout.as_str()), (Some(0), "done\n"));
+    }
+
+    #[test]
+    fn system_launchctl_does_not_wait_for_a_grandchild_holding_the_pipes() {
+        let _p = crate::testutil::process_lock();
+        let t = StubDir::new("grandchild");
+        let stub = crate::testutil::stand_in(&t.0, "launchctl", "/bin/sleep 30 &\necho $!; exit 0");
+        let started = Instant::now();
+        let ran = SystemLaunchctl::new(stub)
+            .run(&["bootstrap"], LONG)
+            .unwrap();
+        let elapsed = started.elapsed();
+        // The grandchild is not ours to wait for; end it.
+        if let Ok(pid) = ran.stdout.trim().parse::<libc::pid_t>() {
+            // SAFETY: kill() of the background sleep the stub reported.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert_eq!((ran.code, ran.timed_out), (Some(0), false), "{ran:?}");
+        assert!(ran.stdout.trim().parse::<u32>().is_ok(), "{ran:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    #[test]
+    fn system_launchctl_inherits_no_extra_descriptor() {
+        use std::os::fd::AsRawFd;
+        let _p = crate::testutil::process_lock();
+        let t = StubDir::new("fds");
+        let extra = std::fs::File::create(t.0.join("extra")).unwrap();
+        // As if another thread created it and was not yet done marking it
+        // close-on-exec.
+        // SAFETY: fcntl() on a descriptor owned by `extra`.
+        assert_eq!(
+            unsafe { libc::fcntl(extra.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+        let stub = crate::testutil::stand_in(
+            &t.0,
+            "launchctl",
+            "if [ -e \"/dev/fd/$1\" ]; then echo open; else echo closed; fi",
+        );
+        let fd = extra.as_raw_fd().to_string();
+        let ran = SystemLaunchctl::new(stub).run(&[&fd], LONG).unwrap();
+        assert_eq!(ran.stdout, "closed\n", "{ran:?}");
+    }
+
+    #[test]
+    fn system_launchctl_default_program_is_bin_launchctl() {
+        assert_eq!(SystemLaunchctl::default().program(), Path::new(PROGRAM));
+        assert_eq!(PROGRAM, "/bin/launchctl");
     }
 }
