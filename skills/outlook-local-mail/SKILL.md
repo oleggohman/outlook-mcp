@@ -2,14 +2,16 @@
 name: outlook-local-mail
 description: "Use when the user asks about their Outlook or Microsoft 365 mail, mail folders, contacts or meetings (check the inbox or a folder, find or read an email, read or summarise an attachment, triage what is urgent or what needs me, analyze a thread, check whether someone replied, look up a meeting). Combines the local hxprobe Outlook MCP (store_status, list_messages, get_attachment ...) and the Microsoft 365 connector (mcp__Microsoft_365__* tools): fast bulk and folder work locally, live and recipient detail from M365, and full fallback to whichever one is available. Also use when either set of tools returns an error, a warning, or empty or stale results."
 metadata:
-  version: "0.3.2"
+  version: "0.4.0"
 ---
 
 # Outlook mail: local Outlook MCP and Microsoft 365 together
 
-Skill version: 0.3.2. It works with the hxprobe program and plugin 0.3.0 or
+Skill version: 0.4.0. It works with the hxprobe program and plugin 0.3.0 or
 newer; when the user asks which version of this skill is in use, say this
-number.
+number. The `store_status` keys `service.launch_agent` and `service.lock`
+and the error `the refresh service could not be started` exist from 0.4.0
+on; an older program has none of them.
 
 ## Overview
 
@@ -278,9 +280,23 @@ counts; what else arrives depends on `kind`:
 - `store_status` returns `built` (when the snapshot was made),
   `store_changed_since_build` (`null` when the live store could not be
   checked) and `service`: `running` (the background service answered),
-  `building` (a rebuild runs now), `version`, `pid`, `last_error`.
+  `building` (a rebuild runs now), `version`, `pid`, `last_error`,
+  `launch_agent` and `lock`.
   `service` is `null` when the server builds the cache itself. The top-level
   `last_error` repeats `service.last_error`; read the top-level one.
+- `service.launch_agent` (macOS) is the background item through which the
+  server starts the service; `null` when the service is not started that
+  way. Its `state`: `not installed` (no agent yet; the next call that needs
+  the service installs it), `not loaded` (installed, not active; the next
+  start loads it), `loaded` (ready, no service process right now: the usual
+  state between calls, since the service exits when idle), `running` (the
+  service runs, `pid` set), `unknown`. `plist` is `current`, `differs` (it
+  is rewritten at the next start) or `missing`. `last_exit_code` 77 means
+  the service was denied the store.
+- `service.lock` names the `pid` and `version` of the service that last
+  held the cache, or is `null`. `stale: true` is normal after the service
+  exited. `running: false` with `stale: false` means a process holds the
+  cache and does not answer: report it.
 - A background service rebuilds the cache when the store changed, the last
   build is at least 15 minutes old (the default) and a call came in. No call
   waits for that rebuild: the call that noticed the change, and the calls
@@ -320,6 +336,7 @@ counts; what else arrives depends on `kind`:
 | `this server is older than the mail cache; restart the MCP client` | Tell the user to restart the MCP client. Do not retry. |
 | `this cache directory serves another store` | Another server uses this cache for another Outlook store. Tell the user to give this server its own `--cache-dir`. Do not retry. |
 | `did not finish within` ... `and may still be running` | The rebuild goes on. Call `store_status` until `service.building` is false; do not call `refresh` again. |
+| `the refresh service could not be started: launchctl` | macOS refused to start the background service. Give the user the whole error text unchanged: it names the step that failed and what to do (for example to turn hxprobe on again under Login Items). Do not retry before 30 seconds. |
 | `the refresh service did not start` or `exited at start` | Report it with the `service.log` path it names. Calls still answer from an existing cache. |
 | `cannot read the store: permission denied` | macOS denied the server the Outlook store, or, from `get_attachment`, the attachment files (mail calls can still work then). Give the user the whole error text unchanged: it names what to do. Do not retry before the user says it is done. |
 | `is not on this Mac` (`get_attachment`) | Outlook has not downloaded the file. Tell the user to open the message in Outlook so that the attachment is downloaded; then call `refresh` and call again. Do not retry before that. |

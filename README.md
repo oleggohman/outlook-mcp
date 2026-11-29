@@ -114,6 +114,15 @@ directory.
 The Outlook store lies in another app's container, which macOS protects, so
 the server program needs **Full Disk Access**.
 
+The grant of the program is enough for mail in every client: on macOS the
+background service that reads the store is started by launchd (see
+[Freshness, cache and background service](#freshness-cache-and-background-service)),
+so the grant of `hxprobe` applies whatever app runs the MCP server, also a
+Claude Desktop or terminal that has no Full Disk Access itself. Attachments
+are still read by the server process itself, which the MCP client starts, so
+in a client app without Full Disk Access `get_attachment` can still be
+denied while mail works.
+
 ### On a managed Mac: the device profile
 
 `mdm/hxprobe-full-disk-access.mobileconfig` grants Full Disk Access to
@@ -142,6 +151,13 @@ then have nothing to set up (a standard user cannot add the entry anyway).
   launcher runs a root-owned program only when its SHA-256 is listed in the
   plugin's `release/SHA256SUMS`, and never writes to it; update it after the
   plugin update has reached the users.
+* The first call that starts the service installs a launch agent (see
+  [Freshness, cache and background service](#freshness-cache-and-background-service)).
+  macOS then shows a "Background Items Added" notice once per user, and the
+  agent appears under System Settings, General, Login Items & Extensions.
+  A managed login items profile (payload `com.apple.servicemanagement`,
+  for example a rule on the label prefix `io.github.oleggohman.hxprobe`)
+  can approve it in advance so that users cannot turn it off.
 * `scripts/release-sign.sh --compare <signed program>` checks a program
   against the profile. It needs no signing identity and writes nothing; exit
   status 0 means the program's designated requirement equals the profile's
@@ -201,7 +217,11 @@ this server cannot read the store: permission denied. Fix: open System Settings,
 ```
 
 The skill passes the whole text to the user. When the launcher could not use
-the shared directory, both errors end with ` Note: ...` that says why.
+the shared directory, both errors end with ` Note: ...` that says why. On
+macOS the note is in the error of the call whose start was denied, but not
+in the service's own `last_error` of later calls: the service runs under
+launchd and does not get the launcher's environment, where the note is
+passed in `HXPROBE_INSTALL_NOTE`.
 
 ### Signed, not notarized
 
@@ -219,7 +239,7 @@ Every tool returns JSON text in one MCP `text` content item;
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `store_status` | none | store path, build time, whether the store changed since, counts of messages, folders, people, events and objects, build time per phase, the last build error, and the background `service` (version, pid, whether a build runs); answered at once |
+| `store_status` | none | store path, build time, whether the store changed since, counts of messages, folders, people, events and objects, build time per phase, the last build error, and the background `service` (version, pid, whether a build runs, its launch agent and lock); answered at once |
 | `refresh` | none | rebuilds the cache now, waits for the build (up to 300 s), then returns `store_status` |
 | `list_folders` | `limit`, `offset` | folders with `guid, name, parent`, Outlook's own counts (`total_count, unread_count`) and the counts of cached mail (`cached_messages, cached_unread`) |
 | `list_messages` | `folder`, `unread_only`, `has_attachment`, `from`, `since`, `until`, `limit`, `offset` | messages with `guid, subject, sender_name, sender_address, sent, is_read, has_attachment, folder, preview`; newest first |
@@ -362,8 +382,25 @@ client session) only reads that database.
 
 * **One service per cache directory**, shared by every client and session. It
   is started by the first tool call that finds none and exits after 30
-  minutes without a request; the next call starts it again. No launchd job is
-  installed.
+  minutes without a request; the next call starts it again.
+* **A launch agent starts it on macOS.** The server never starts the service
+  as its own child there. It installs a per-user launch agent,
+  `io.github.oleggohman.hxprobe.service` (for another `--cache-dir` that
+  label plus `.` and 16 hex digits), as
+  `~/Library/LaunchAgents/<label>.plist`, and asks launchd to start it
+  (`launchctl kickstart`) whenever a call finds no service. The agent runs
+  on demand only: it is not started at login and not restarted after an
+  exit. The first call that needs a start writes the plist and loads it, and
+  any later start rewrites a plist that is missing or differs from the
+  server's options, so nothing has to be installed by hand. The reason is
+  Full Disk Access: a process started by launchd is checked against the
+  grant of `hxprobe` itself, while a child of the MCP server would be
+  checked against the app that runs the server. On other systems the
+  service is a detached child.
+* **Exit record.** A service that exits with an error (another service holds
+  the cache, permission denied, a start error) leaves its status in
+  `<cache dir>/service.exit`, which the server reads to report the start; a
+  service that runs removes it.
 * **Rebuilds** happen in the background when the store changed, at most once
   every 15 minutes (`--refresh-secs`), and only while calls arrive. The call
   that notices the change is answered at once from the previous database, so
@@ -374,19 +411,35 @@ client session) only reads that database.
   for a build (up to 50 s). On a store of 330 MB with about 21,500 messages a
   build takes 11 to 13 s; the database is about 830 MB.
 * **Upgrades.** A server that finds an older service stops it and starts its
-  own.
+  own. Under launchd the server cannot know beforehand whether the new
+  service will be allowed to read the store, so it stops a working older
+  service also when the new one then turns out to be denied; only after
+  such a denied start does it keep a further older service.
 * **A failed build** keeps the previous database in use; the error shows in
   `last_error` and as the `warning` of mail results.
 
-Show the status of the service, or stop it:
+Show the status of the service, stop it, or remove the launch agent:
 
 ```sh
 /Users/Shared/hxprobe/bin/hxprobe service --status
 /Users/Shared/hxprobe/bin/hxprobe service --stop
+/Users/Shared/hxprobe/bin/hxprobe service --uninstall
 ```
 
 `--status` prints one JSON line (`version`, `pid`, `store_path`, `building`,
-`built_unix`, `last_error`, ...). The log is
+`built_unix`, `last_error`, ...). `--uninstall` unloads the launch agent
+(which ends a service that launchd runs) and deletes its plist; a service
+started otherwise is left to `--stop`. It succeeds also when there is
+nothing to remove, and the next call that needs a start installs the agent
+again.
+
+In `store_status`, `service.launch_agent` shows the agent: `label`,
+`plist` (`missing`, `current`, `differs`), `state` (`not installed`,
+`not loaded`, `loaded`, `running`, `unknown`; `loaded` is the usual state
+between calls), `pid` and `last_exit_code`; it is `null` when the service is
+not started through launchd. `service.lock` shows the `pid` and `version`
+in `service.lock` and whether that process is gone (`stale`, normal after
+the service exited); it is `null` without the file. The log is
 `~/Library/Caches/hxprobe-mcp/service.log`: builds, timings, counts and
 errors, never mail content.
 
@@ -409,6 +462,8 @@ rm -rf ~/Library/Caches/hxprobe-mcp
 | `this server is older than the mail cache; restart the MCP client` | A newer version built the cache. Restart the client so that it runs the new version. |
 | `the rebuild did not finish within 300 s and may still be running; call store_status later` | `refresh` stopped waiting; the build goes on. |
 | `the refresh service did not start; see <cache dir>/service.log` | Read the log; a new start is tried after 30 s. |
+| `the refresh service could not be started: launchctl <step> failed (<status>): ...` | launchd refused to load or start the launch agent. Check that hxprobe is on under System Settings, General, Login Items & Extensions, and read the log; a new start is tried after 30 s. |
+| hxprobe was turned off under Login Items & Extensions | Every start fails with the error above, and mail is served from the last cache with a `warning`. Turn it on again and call again after 30 s. |
 | `this cache directory serves another store: <path>; use another --cache-dir` | Two stores share one cache directory; give each its own `--cache-dir`. |
 | `no Outlook store found under the default profile directory; pass --store` | Outlook has no store at the usual place, or several profiles have one. Register the server with `--store <file>`. |
 | Mail looks old | Call `store_status`: `built` is the snapshot time, `last_error` says why it is not refreshed. `refresh` forces a rebuild. |
@@ -528,6 +583,12 @@ status 2.
   `0600`. The service listens on a Unix socket in that directory, not on a
   network port, and the socket carries only status, refresh and stop
   requests.
+* **The launch agent.** `~/Library/LaunchAgents/<label>.plist` (mode
+  `0644`) holds the label, the program path, the store path, the cache
+  directory, `--refresh-secs`, `--idle-secs` and the log path: paths and
+  options, no mail data. The server reads `launchctl print` only for the
+  `state`, `pid` and `last exit code` shown in `store_status`; nothing else
+  of its output is kept, logged or shown.
 * **The cache is a plaintext copy of the mailbox.** Protect
   `~/Library/Caches/hxprobe-mcp` like the mailbox itself, or delete it.
 * **Logs** carry tool names, counts, timings, paths and errors, never message
@@ -557,11 +618,16 @@ status 2.
 
 ## Uninstall
 
-1. Quit the MCP clients (a desktop app with Cmd+Q) and stop the service:
+1. Quit the MCP clients (a desktop app with Cmd+Q), stop the service and
+   remove the launch agent:
 
    ```sh
    /Users/Shared/hxprobe/bin/hxprobe service --stop
+   /Users/Shared/hxprobe/bin/hxprobe service --uninstall
    ```
+
+   For a server registered with `--cache-dir`, pass the same
+   `--cache-dir` to both commands.
 2. Remove the plugin, or the MCP registration, from each client.
 3. Remove the program and the cache:
 
@@ -572,7 +638,8 @@ status 2.
 
    A root-owned `/Users/Shared/hxprobe` is removed by an administrator.
 4. Remove the `hxprobe` entries from System Settings, Privacy & Security,
-   Full Disk Access.
+   Full Disk Access, and the `hxprobe` entry under General, Login Items &
+   Extensions if it is still listed.
 
 ## Development
 

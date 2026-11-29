@@ -4,6 +4,51 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-11-29
+
+### Added
+
+- On macOS the MCP server starts the refresh service through a per-user
+  launch agent, `io.github.oleggohman.hxprobe.service` in
+  `~/Library/LaunchAgents` (another `--cache-dir` gets that label plus a
+  hash of the directory). The first call that needs a start installs and
+  loads it, and a later start repairs a plist that is missing or differs;
+  the job runs on demand only, with no `RunAtLoad` and no `KeepAlive`, and
+  still exits after `--idle-secs`. macOS shows a "Background Items Added"
+  notice once per user.
+- `hxprobe service --uninstall [--cache-dir <dir>]` unloads the launch agent
+  and deletes its plist; it succeeds also when nothing is installed. There
+  is no `--install`: the server installs the agent itself.
+- `store_status` reports `service.launch_agent` (`label`, `plist`, `state`,
+  `pid`, `last_exit_code`) and `service.lock` (`pid`, `version`, `stale`).
+  Of `launchctl print` only those fields are read; nothing else of its
+  output is kept, logged or shown.
+- The service writes `<cache dir>/service.exit` (`<pid> <status>`) before an
+  exit with an error, so the server can report a start it did not spawn.
+- The error `the refresh service could not be started: launchctl <step>
+  failed ...` for a launch agent that launchd does not load or start (for
+  example one turned off under Login Items & Extensions); starts are then
+  blocked for 30 s.
+
+### Changed
+
+- On macOS the service is started by launchd and never as a child of the
+  MCP server; there is no fallback to a child. Other systems keep the
+  detached child.
+- An older service is stopped before it is known whether the new one may
+  read the store: the server's own access no longer predicts the service's.
+  Only after a denied start is a further older service kept.
+- Under launchd the service does not get the launcher's environment, so the
+  ` Note: ...` of `HXPROBE_INSTALL_NOTE` is in the error of a denied start
+  but not in the service's own `last_error`.
+
+### Fixed
+
+- No mail in a client without Full Disk Access (for example Claude Desktop)
+  although the program had it: the service was a child of that client, so
+  macOS checked the client's access instead of the program's. Attachments
+  are still read by the server process itself.
+
 ## [0.3.2] - 2026-11-26
 
 The hxprobe program has no functional change; its version follows the skill.
@@ -321,6 +366,7 @@ Plugin release; the hxprobe program stays at 0.2.0.
 - Prebuilt program for Apple Silicon Macs, verified by the launcher against
   `release/SHA256SUMS`.
 
+[0.4.0]: https://github.com/oleggohman/outlook-mcp/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/oleggohman/outlook-mcp/compare/v0.3.0...v0.3.2
 [0.3.0]: https://github.com/oleggohman/outlook-mcp/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/oleggohman/outlook-mcp/compare/v0.2.3...v0.2.4

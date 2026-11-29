@@ -36,6 +36,9 @@ hxprobe mcp    [options]                  read-only MCP server on stdin/stdout (
 hxprobe service [options]                 background builder of the MCP cache (see README.md)
 hxprobe service --status|--stop [--cache-dir <dir>]
                                           show or stop that builder
+hxprobe service --uninstall [--cache-dir <dir>]
+                                          macOS: remove the launch agent that
+                                          starts that builder
 hxprobe --version                         print "hxprobe <version>"
 ```
 
