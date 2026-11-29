@@ -241,6 +241,10 @@ fn stop(child: &mut Child, pid: u32) {
 /// Exit status of `kickstart` for a label that is not loaded (Task 1 spike).
 pub const NOT_LOADED: i32 = 113;
 
+/// Exit status of `bootout` for a label that is not loaded ("No such
+/// process"; seen on macOS 27 for a label that never existed).
+pub const BOOTOUT_NOT_LOADED: i32 = 3;
+
 /// Exit status of `bootstrap` for a job that is loaded already (Task 1
 /// spike). A real failure can have it too, so it is believed only when the
 /// `kickstart` after it does not say [`NOT_LOADED`].
@@ -309,60 +313,104 @@ impl Agent {
 
     /// Make the agent's plist `want` and start the job: with the plist
     /// current only `kickstart` it (loading it when launchd does not know
-    /// it), otherwise write the plist, `bootout` the old job and load and
+    /// it), otherwise `bootout` the old job, write the plist and load and
     /// start the new one. Returns when the job was spawned, or when the
     /// spawn is pending after a `kickstart` that timed out. An error is the
     /// text for the user, naming the `launchctl` step that failed.
+    ///
+    /// When the `bootout` did not show that the old job is gone and the
+    /// `bootstrap` then does not load the new plist, launchd may still hold
+    /// the old definition: that is an error, and the plist is put back as
+    /// it was, so that the next start replaces the job again instead of
+    /// taking a current plist for a current job.
     pub fn ensure_started(&mut self, want: &str) -> Result<Started, String> {
         let path = self.plist_path();
         let target = format!("gui/{}/{}", self.uid, self.label);
-        if std::fs::read(&path).ok().as_deref() == Some(want.as_bytes()) {
+        let old = std::fs::read(&path).ok();
+        if old.as_deref() == Some(want.as_bytes()) {
             let k = self.run(&["kickstart", &target], KICKSTART_TIMEOUT)?;
             return match k {
                 k if k.timed_out => Ok(Started::Pending),
                 k if k.code == Some(0) => Ok(Started::Spawned),
-                k if k.code == Some(NOT_LOADED) => self.load_and_start(&path, &target),
+                k if k.code == Some(NOT_LOADED) => self
+                    .load_and_start(&path, &target, true)
+                    .map_err(|e| e.text),
                 k => Err(self.failed("kickstart", &k)),
             };
         }
-        write_plist(&path, want).map_err(|e| self.text(&e))?;
-        // It may not be loaded; whatever it says, the load below tells.
-        let _ = self.ctl.run(&["bootout", &target], RUN_TIMEOUT);
-        self.load_and_start(&path, &target)
+        // Before the plist is written: a process that ends in between
+        // leaves the old plist, never a new one beside the old job.
+        let gone = matches!(
+            self.ctl.run(&["bootout", &target], RUN_TIMEOUT),
+            Ok(Ran {
+                code: Some(0 | BOOTOUT_NOT_LOADED | NOT_LOADED),
+                timed_out: false,
+                ..
+            })
+        );
+        write_plist(&path, want.as_bytes()).map_err(|e| self.text(&e))?;
+        self.load_and_start(&path, &target, gone).map_err(|e| {
+            if !e.loaded {
+                put_back(&path, old.as_deref());
+            }
+            e.text
+        })
     }
 
     /// `bootstrap` the plist at `path` and `kickstart` the job, again while
     /// the `kickstart` finds it not loaded, until [`Agent::load_wait`] has
     /// passed. A `bootstrap` of [`ALREADY_LOADED`] counts as loaded (another
-    /// client was first) unless the `kickstart` after it disagrees.
-    fn load_and_start(&mut self, path: &Path, target: &str) -> Result<Started, String> {
-        let plist = utf8(path.as_os_str())
-            .map_err(|e| self.text(&e))?
-            .to_string();
+    /// client was first) unless the `kickstart` after it disagrees; without
+    /// `gone` (a job with another definition may be loaded) only once a
+    /// `bootstrap` of this call has loaded the plist.
+    fn load_and_start(
+        &mut self,
+        path: &Path,
+        target: &str,
+        gone: bool,
+    ) -> Result<Started, LoadError> {
+        // Whether what launchd holds is known to be the plist at `path`.
+        let mut loaded = gone;
+        let plist = match utf8(path.as_os_str()) {
+            Ok(p) => p.to_string(),
+            Err(e) => {
+                let text = self.text(&e);
+                return Err(LoadError { text, loaded });
+            }
+        };
         let domain = format!("gui/{}", self.uid);
         let begun = Instant::now();
         loop {
-            let b = self.run(&["bootstrap", &domain, &plist], RUN_TIMEOUT)?;
-            if b.timed_out || !matches!(b.code, Some(0) | Some(ALREADY_LOADED)) {
-                return Err(self.failed("bootstrap", &b));
+            let b = self
+                .run(&["bootstrap", &domain, &plist], RUN_TIMEOUT)
+                .map_err(|text| LoadError { text, loaded })?;
+            let accepted = match b.code {
+                _ if b.timed_out => false,
+                Some(0) => true,
+                Some(ALREADY_LOADED) => loaded,
+                _ => false,
+            };
+            if !accepted {
+                let text = self.failed("bootstrap", &b);
+                return Err(LoadError { text, loaded });
             }
-            let k = self.run(&["kickstart", target], KICKSTART_TIMEOUT)?;
+            loaded = true;
+            let k = self
+                .run(&["kickstart", target], KICKSTART_TIMEOUT)
+                .map_err(|text| LoadError { text, loaded })?;
             if k.timed_out {
                 return Ok(Started::Pending);
             }
-            match k.code {
+            let text = match k.code {
                 Some(0) => return Ok(Started::Spawned),
-                Some(NOT_LOADED) => {}
-                _ => return Err(self.failed("kickstart", &k)),
-            }
-            if begun.elapsed() >= self.load_wait {
-                return Err(if b.code == Some(ALREADY_LOADED) {
-                    self.failed("bootstrap", &b)
-                } else {
-                    self.failed("kickstart", &k)
-                });
-            }
-            thread::sleep(LOAD_RETRY);
+                Some(NOT_LOADED) if begun.elapsed() < self.load_wait => {
+                    thread::sleep(LOAD_RETRY);
+                    continue;
+                }
+                Some(NOT_LOADED) if b.code == Some(ALREADY_LOADED) => self.failed("bootstrap", &b),
+                _ => self.failed("kickstart", &k),
+            };
+            return Err(LoadError { text, loaded });
         }
     }
 
@@ -516,10 +564,29 @@ pub fn parse_print(out: &str) -> Printed {
     p
 }
 
+/// Why [`Agent::load_and_start`] failed.
+struct LoadError {
+    /// The text for the user.
+    text: String,
+    /// Whether launchd holds the plist that was to be loaded, as far as
+    /// known: false when a job with another definition may be loaded.
+    loaded: bool,
+}
+
+/// Make the plist at `path` what it was before a rewrite: `old`, or no
+/// file. Best effort; when `old` cannot be written the file is removed, so
+/// that it is never taken for the plist of the loaded job.
+fn put_back(path: &Path, old: Option<&[u8]>) {
+    if old.is_some_and(|text| write_plist(path, text).is_ok()) {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 /// Write `text` to the plist at `path`, mode 0644, through a temporary file
 /// in the same directory that is renamed over it; the directory is created
 /// when missing.
-fn write_plist(path: &Path, text: &str) -> Result<(), String> {
+fn write_plist(path: &Path, text: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let fail = |p: &Path, e: std::io::Error| format!("cannot write {}: {e}", p.display());
@@ -536,7 +603,7 @@ fn write_plist(path: &Path, text: &str) -> Result<(), String> {
             .open(&tmp)?;
         // The mode above is narrowed by the umask; the plist must be 0644.
         f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-        f.write_all(text.as_bytes())?;
+        f.write_all(text)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     })();
@@ -1222,6 +1289,135 @@ mod tests {
                 WANT
             );
             assert_eq!(fake.calls(), vec![out(), boot(&t.0), kick()]);
+        }
+
+        #[test]
+        fn old_job_is_booted_out_before_the_plist_is_written() {
+            let t = StubDir::new("agent-order");
+            install(&t, "<plist>old</plist>\n");
+            let fake = FakeLaunchctl::new();
+            let path = plist_path(&t.0, "l");
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (file, at_bootout) = (path.clone(), seen.clone());
+            fake.on(
+                "bootout",
+                Box::new(move |_| {
+                    *at_bootout.lock().unwrap() = std::fs::read_to_string(&file).ok();
+                    None
+                }),
+            );
+            assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Spawned));
+            assert_eq!(
+                seen.lock().unwrap().as_deref(),
+                Some("<plist>old</plist>\n")
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), WANT);
+        }
+
+        #[test]
+        fn failed_bootout_then_bootstrap_5_is_an_error_and_keeps_the_old_plist() {
+            let t = StubDir::new("agent-stale");
+            install(&t, "<plist>old</plist>\n");
+            let fake = FakeLaunchctl::new();
+            fake.answer("bootout", vec![ran(5, "Boot-out failed: 5")]);
+            fake.answer(
+                "bootstrap",
+                vec![ran(ALREADY_LOADED, "Bootstrap failed: 5")],
+            );
+            let mut a = agent(&t, &fake);
+            let err = a.ensure_started(WANT).unwrap_err();
+            assert!(
+                err.contains("launchctl bootstrap failed (5): Bootstrap failed: 5"),
+                "{err}"
+            );
+            // The old definition may still be loaded: nothing was started,
+            // and the old plist makes the next start replace it again.
+            assert_eq!(fake.calls(), vec![out(), boot(&t.0)]);
+            let path = plist_path(&t.0, "l");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "<plist>old</plist>\n"
+            );
+            let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, vec![OsString::from("l.plist")]);
+
+            // The next start, with a bootout that works, replaces it.
+            fake.answer("bootout", vec![ran(0, "")]);
+            fake.answer("bootstrap", vec![ran(0, "")]);
+            assert_eq!(a.ensure_started(WANT), Ok(Started::Spawned));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), WANT);
+        }
+
+        #[test]
+        fn failed_bootout_then_bootstrap_5_without_an_old_plist_leaves_none() {
+            for (name, bootout) in [
+                ("agent-stale-none", ran(1, "Boot-out failed: 1")),
+                ("agent-stale-err", Err("no launchctl".into())),
+                ("agent-stale-timeout", Ok(fake_timed_out())),
+            ] {
+                let t = StubDir::new(name);
+                let fake = FakeLaunchctl::new();
+                fake.answer("bootout", vec![bootout]);
+                fake.answer("bootstrap", vec![ran(ALREADY_LOADED, "")]);
+                let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+                assert!(err.contains("launchctl bootstrap failed (5)"), "{err}");
+                assert_eq!(fake.calls(), vec![out(), boot(&t.0)]);
+                assert!(!plist_path(&t.0, "l").exists(), "{name}");
+            }
+        }
+
+        #[test]
+        fn failed_bootout_and_failed_bootstrap_keep_the_old_plist() {
+            let t = StubDir::new("agent-stale-b1");
+            install(&t, "<plist>old</plist>\n");
+            let fake = FakeLaunchctl::new();
+            fake.answer("bootout", vec![ran(5, "Boot-out failed: 5")]);
+            fake.answer("bootstrap", vec![ran(1, "Operation not permitted")]);
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            assert!(err.contains("launchctl bootstrap failed (1)"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(plist_path(&t.0, "l")).unwrap(),
+                "<plist>old</plist>\n"
+            );
+        }
+
+        #[test]
+        fn bootout_of_a_job_that_is_not_loaded_still_accepts_bootstrap_5() {
+            // Another client loaded the same plist in between.
+            for (name, code) in [
+                ("agent-gone-3", BOOTOUT_NOT_LOADED),
+                ("agent-gone-113", NOT_LOADED),
+            ] {
+                let t = StubDir::new(name);
+                let fake = FakeLaunchctl::new();
+                fake.answer("bootout", vec![ran(code, "Boot-out failed")]);
+                fake.answer("bootstrap", vec![ran(ALREADY_LOADED, "")]);
+                assert_eq!(agent(&t, &fake).ensure_started(WANT), Ok(Started::Spawned));
+                assert_eq!(fake.calls(), vec![out(), boot(&t.0), kick()]);
+                assert_eq!(
+                    std::fs::read_to_string(plist_path(&t.0, "l")).unwrap(),
+                    WANT
+                );
+            }
+        }
+
+        #[test]
+        fn failed_bootout_then_a_kickstart_that_fails_keeps_the_new_plist() {
+            // The bootstrap loaded the new definition; the file is right.
+            let t = StubDir::new("agent-stale-k5");
+            install(&t, "<plist>old</plist>\n");
+            let fake = FakeLaunchctl::new();
+            fake.answer("bootout", vec![ran(5, "Boot-out failed: 5")]);
+            fake.answer("kickstart", vec![ran(5, "Input/output error")]);
+            let err = agent(&t, &fake).ensure_started(WANT).unwrap_err();
+            assert!(err.contains("launchctl kickstart failed (5)"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(plist_path(&t.0, "l")).unwrap(),
+                WANT
+            );
         }
 
         #[test]
