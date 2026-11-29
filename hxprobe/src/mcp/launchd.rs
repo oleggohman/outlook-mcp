@@ -105,8 +105,10 @@ const MAX_OUTPUT: u64 = 1 << 20;
 
 /// How long the output of a run that has ended is still read: what it
 /// wrote is in the pipe by then, so this only bounds the wait for an end
-/// of file that a process it left behind would hold off.
-const DRAIN: Duration = Duration::from_millis(100);
+/// of file that a process it left behind would hold off. Long enough for
+/// the readers to empty the pipes on a loaded machine; the wait ends as
+/// soon as both are done.
+const DRAIN: Duration = Duration::from_secs(1);
 
 /// How often the exit of a running `launchctl` is checked.
 const POLL: Duration = Duration::from_millis(5);
