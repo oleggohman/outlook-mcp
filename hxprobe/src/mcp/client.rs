@@ -2298,4 +2298,441 @@ mod tests {
         let e = Client::new(&long, Path::new("/s"), PathBuf::from("/p"), 900, 60).unwrap_err();
         assert!(e.contains("too long"), "{e}");
     }
+
+    /// A [`Client`] over [`LaunchdStarter`](crate::mcp::launchd::LaunchdStarter)
+    /// and a [`FakeLaunchctl`](crate::testutil::FakeLaunchctl) whose
+    /// `kickstart` plays what launchd would do.
+    #[cfg(target_os = "macos")]
+    mod with_launchd {
+        use super::*;
+        use crate::mcp::launchd::{LaunchdStarter, Ran};
+        use crate::testutil::{fake_ran, fake_timed_out, FakeLaunchctl};
+
+        /// When each `kickstart` was entered and when it returned.
+        type Spans = Arc<Mutex<Vec<(Instant, Instant)>>>;
+
+        /// Services the `kickstart` closures started; they end when the
+        /// test drops them.
+        type Services = Arc<Mutex<Vec<Played>>>;
+
+        fn starter(t: &TestDir, fake: &FakeLaunchctl) -> LaunchdStarter {
+            LaunchdStarter::new("l".into(), t.0.clone(), 501, Box::new(fake.clone()))
+        }
+
+        /// A client of `t` over `s`; its program is a script that records
+        /// each run, which nothing must run.
+        fn client_over(t: &TestDir, s: LaunchdStarter) -> Client {
+            t.client(t.script("svc", "exit 3"))
+                .with_starter(Box::new(s))
+        }
+
+        /// Run `f` with the number of the call (from 0) on every
+        /// `kickstart`; the spans of the calls.
+        fn on_kickstart(
+            fake: &FakeLaunchctl,
+            mut f: impl FnMut(usize) -> Option<Result<Ran, String>> + Send + 'static,
+        ) -> Spans {
+            let spans: Spans = Arc::default();
+            let seen = Arc::clone(&spans);
+            let mut n = 0;
+            fake.on(
+                "kickstart",
+                Box::new(move |_| {
+                    let entered = Instant::now();
+                    let r = f(n);
+                    n += 1;
+                    seen.lock().unwrap().push((entered, Instant::now()));
+                    r
+                }),
+            );
+            spans
+        }
+
+        /// Start a service of this version on the socket of `t` into
+        /// `services`.
+        fn serve(t: &TestDir, services: &Services) -> impl Fn() + Send + 'static {
+            let (sock, store, services) = (t.sock(), t.store(), Arc::clone(services));
+            move || {
+                let store = store.clone();
+                let played =
+                    Played::start(&sock, move |_| status_line(proto::VERSION, 4242, &store));
+                services.lock().unwrap().push(played);
+            }
+        }
+
+        /// The same, `after` the call, from another thread.
+        fn serve_later(t: &TestDir, services: &Services, after: Duration) -> impl Fn() + Send {
+            let start = serve(t, services);
+            let start = Arc::new(start);
+            move || {
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    thread::sleep(after);
+                    start();
+                });
+            }
+        }
+
+        fn kickstarts(fake: &FakeLaunchctl) -> usize {
+            fake.calls().iter().filter(|c| c[0] == "kickstart").count()
+        }
+
+        fn verbs(fake: &FakeLaunchctl) -> Vec<String> {
+            fake.calls().into_iter().map(|c| c[0].clone()).collect()
+        }
+
+        /// No `kickstart` began before the one before it had returned.
+        fn no_overlap(spans: &Spans) -> bool {
+            spans.lock().unwrap().windows(2).all(|w| w[0].1 <= w[1].0)
+        }
+
+        /// The time from the return of each `kickstart` to the start of
+        /// the next one.
+        fn gaps(spans: &Spans) -> Vec<Duration> {
+            let s = spans.lock().unwrap();
+            s.windows(2).map(|w| w[1].0 - w[0].1).collect()
+        }
+
+        #[test]
+        fn kickstart_that_starts_a_service_makes_the_call_succeed_without_a_child() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let services = Services::default();
+            let start = serve(&t, &services);
+            let spans = on_kickstart(&fake, move |_| {
+                start();
+                None
+            });
+            let mut c = client_over(&t, starter(&t, &fake));
+            assert_eq!(c.call(&Request::Touch, NOW).unwrap().pid, 4242);
+            assert_eq!(verbs(&fake), ["bootout", "bootstrap", "kickstart"]);
+            assert_eq!(spans.lock().unwrap().len(), 1);
+            // This process ran nothing: launchd started the service.
+            assert_eq!(t.runs(), 0);
+            assert_eq!(services.lock().unwrap()[0].requests(), [Request::Touch]);
+        }
+
+        #[test]
+        fn denied_record_is_the_denial_text_at_once_and_blocks_for_10_s() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let (dir, pid) = (t.cache(), gone_pid());
+            on_kickstart(&fake, move |_| {
+                service::write_exit_record(&dir, pid, service::EXIT_PERMISSION).unwrap();
+                None
+            });
+            let program = t.script("svc", "exit 3");
+            let note = Some("Note: ask IT.".to_string());
+            let mut c = t
+                .client(program.clone())
+                .with_timeouts(LONG, SHORT, SHORT)
+                .with_remedy(proto::Remedy {
+                    program: None,
+                    note: note.clone(),
+                })
+                .with_starter(Box::new(starter(&t, &fake)));
+            let started = Instant::now();
+            let e = c.call(&Request::Touch, NOW).unwrap_err();
+            assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
+            let remedy = proto::Remedy {
+                program: Some(program),
+                note,
+            };
+            assert_eq!(
+                e,
+                proto::denied_text(proto::Denied::Service, &remedy, &t.cache())
+            );
+            let calls = fake.calls().len();
+            assert_eq!(
+                c.call(&Request::Touch, NOW + proto::PERMISSION_BLOCK_SECS - 1),
+                Err(e)
+            );
+            assert_eq!(fake.calls().len(), calls);
+            assert!(c
+                .call(&Request::Touch, NOW + proto::PERMISSION_BLOCK_SECS)
+                .is_err());
+            assert_eq!(kickstarts(&fake), 2);
+            assert_eq!(t.runs(), 0);
+        }
+
+        #[test]
+        fn lost_lock_record_keeps_probing_until_the_start_timeout() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let (dir, pid) = (t.cache(), gone_pid());
+            let spans = on_kickstart(&fake, move |_| {
+                service::write_exit_record(&dir, pid, service::EXIT_BUSY).unwrap();
+                None
+            });
+            let mut c = client_over(&t, starter(&t, &fake)).with_timeouts(
+                Duration::from_millis(2500),
+                SHORT,
+                SHORT,
+            );
+            let started = Instant::now();
+            let e = c.call(&Request::Touch, NOW).unwrap_err();
+            assert!(e.contains("did not start"), "{e}");
+            assert!(started.elapsed() >= Duration::from_millis(2500));
+            // Started again once the silent-peer delay passed.
+            assert_eq!(spans.lock().unwrap().len(), 2);
+            assert!(gaps(&spans)[0] >= proto::SILENT_PEER, "{:?}", gaps(&spans));
+            assert!(no_overlap(&spans));
+        }
+
+        #[test]
+        fn failing_bootstrap_is_blocked_for_30_s_without_launchctl() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            fake.answer(
+                "bootstrap",
+                vec![Ok(fake_ran(
+                    1,
+                    "",
+                    "Bootstrap failed: 1: Operation not permitted",
+                ))],
+            );
+            let mut c = client_over(&t, starter(&t, &fake));
+            let e = c.call(&Request::Touch, NOW).unwrap_err();
+            assert!(
+                e.starts_with(
+                    "the refresh service could not be started: launchctl bootstrap failed (1): \
+                     Bootstrap failed: 1: Operation not permitted. "
+                ),
+                "{e}"
+            );
+            let calls = fake.calls().len();
+            assert_eq!(
+                c.call(&Request::Touch, NOW + proto::START_BLOCK_SECS - 1),
+                Err(e)
+            );
+            assert_eq!(fake.calls().len(), calls);
+            assert!(c
+                .call(&Request::Touch, NOW + proto::START_BLOCK_SECS)
+                .is_err());
+            assert!(fake.calls().len() > calls);
+        }
+
+        #[test]
+        fn older_service_is_stopped_then_the_agent_is_started() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let (store, old_pid) = (t.store(), gone_pid());
+            let old = Played::start(&t.sock(), move |r| match r {
+                Request::Shutdown { .. } => "{\"ok\":true,\"stopping\":true}\n".into(),
+                _ => status_line("0.0.1", old_pid, &store),
+            });
+            let fake = FakeLaunchctl::new();
+            let services = Services::default();
+            let start = serve(&t, &services);
+            let asked = old.requests.clone();
+            on_kickstart(&fake, move |_| {
+                // The old service was asked to stop before the agent starts.
+                assert_eq!(asked.lock().unwrap().len(), 2);
+                start();
+                None
+            });
+            let mut c = client_over(&t, starter(&t, &fake));
+            assert_eq!(c.call(&Request::Touch, NOW).unwrap().pid, 4242);
+            assert_eq!(old.requests(), [Request::Touch, shutdown("0.0.1")]);
+            assert_eq!(verbs(&fake), ["bootout", "bootstrap", "kickstart"]);
+        }
+
+        #[test]
+        fn kickstart_lost_while_the_service_exits_is_repeated() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let services = Services::default();
+            let start = serve(&t, &services);
+            // The first `kickstart` meets an instance on its way out and
+            // does nothing; the second starts the service.
+            let spans = on_kickstart(&fake, move |n| {
+                if n > 0 {
+                    start();
+                }
+                None
+            });
+            let mut c = client_over(&t, starter(&t, &fake)).with_timeouts(
+                proto::START_TIMEOUT,
+                SHORT,
+                SHORT,
+            );
+            let started = Instant::now();
+            assert_eq!(c.call(&Request::Touch, NOW).unwrap().pid, 4242);
+            assert!(started.elapsed() < proto::START_TIMEOUT);
+            assert_eq!(spans.lock().unwrap().len(), 2);
+            assert!(gaps(&spans)[0] >= proto::SILENT_PEER, "{:?}", gaps(&spans));
+            assert!(c.blocked_until.is_none() && c.last_error.is_none());
+        }
+
+        #[test]
+        fn kickstart_that_blocks_past_the_start_timeout_succeeds() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let services = Services::default();
+            let start = serve(&t, &services);
+            let spans = on_kickstart(&fake, move |_| {
+                thread::sleep(Duration::from_secs(1));
+                start();
+                None
+            });
+            let mut c = client_over(&t, starter(&t, &fake));
+            assert_eq!(c.call(&Request::Touch, NOW).unwrap().pid, 4242);
+            assert_eq!(spans.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn timed_out_kickstart_is_pending_and_not_repeated() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let services = Services::default();
+            // launchd spawns the job after the `kickstart` was killed, past
+            // the silent-peer delay.
+            let later = serve_later(
+                &t,
+                &services,
+                proto::SILENT_PEER + Duration::from_millis(500),
+            );
+            let spans = on_kickstart(&fake, move |_| {
+                later();
+                Some(Ok(fake_timed_out()))
+            });
+            let mut s = starter(&t, &fake);
+            s.throttle = Duration::from_secs(5);
+            let mut c = client_over(&t, s).with_timeouts(LONG, SHORT, SHORT);
+            assert_eq!(c.call(&Request::Touch, NOW).unwrap().pid, 4242);
+            // Pending: the client probed, and started nothing more.
+            assert_eq!(spans.lock().unwrap().len(), 1);
+            assert_eq!(kickstarts(&fake), 1);
+            assert!(no_overlap(&spans));
+        }
+
+        #[test]
+        fn blocked_kickstart_is_not_taken_for_a_lost_one() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let services = Services::default();
+            let later = serve_later(&t, &services, Duration::from_millis(100));
+            let spans = on_kickstart(&fake, move |_| {
+                thread::sleep(proto::SILENT_PEER + Duration::from_millis(500));
+                later();
+                None
+            });
+            let mut c = client_over(&t, starter(&t, &fake)).with_timeouts(LONG, SHORT, SHORT);
+            assert_eq!(c.call(&Request::Touch, NOW).unwrap().pid, 4242);
+            assert_eq!(spans.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn kickstart_that_never_starts_anything_is_repeated_until_the_start_timeout() {
+            let _p = process_lock();
+            let t = TestDir::new();
+            let fake = FakeLaunchctl::new();
+            let spans = on_kickstart(&fake, |_| None);
+            let mut c = client_over(&t, starter(&t, &fake)).with_timeouts(
+                Duration::from_secs(5),
+                SHORT,
+                SHORT,
+            );
+            let e = c.call(&Request::Touch, NOW).unwrap_err();
+            assert!(e.starts_with("the refresh service did not start"), "{e}");
+            assert_eq!(spans.lock().unwrap().len(), 3, "{:?}", gaps(&spans));
+            for gap in gaps(&spans) {
+                assert!(gap >= proto::SILENT_PEER, "{gap:?}");
+            }
+            assert!(no_overlap(&spans));
+        }
+
+        /// Sends stderr of this process to a file while it lives.
+        struct StderrTo(libc::c_int);
+
+        impl StderrTo {
+            fn file(path: &Path) -> StderrTo {
+                let f = File::create(path).unwrap();
+                // SAFETY: dup() and dup2() of open descriptors.
+                unsafe {
+                    let saved = libc::dup(2);
+                    assert!(saved >= 0);
+                    assert!(libc::dup2(f.as_raw_fd(), 2) >= 0);
+                    StderrTo(saved)
+                }
+            }
+        }
+
+        impl Drop for StderrTo {
+            fn drop(&mut self) {
+                // SAFETY: restores the descriptor saved by `file`.
+                unsafe {
+                    libc::dup2(self.0, 2);
+                    libc::close(self.0);
+                }
+            }
+        }
+
+        #[test]
+        fn no_error_or_log_line_holds_anything_of_launchctl_output() {
+            const MARKER: &str = "MARKER-print-5c1e";
+            let _p = process_lock();
+            let logged = TestDir::new();
+            let log = logged.0.join("stderr");
+            let mut errors = Vec::new();
+            let mut calls = Vec::new();
+            {
+                let _to = StderrTo::file(&log);
+                for case in 0..4 {
+                    let t = TestDir::new();
+                    let fake = FakeLaunchctl::new();
+                    let out = |code: i32| Ok(fake_ran(code, MARKER, ""));
+                    fake.answer("print", vec![out(0)]);
+                    fake.answer("bootout", vec![out(0)]);
+                    fake.answer("bootstrap", vec![out(0)]);
+                    fake.answer("kickstart", vec![out(0)]);
+                    match case {
+                        // `bootstrap` fails.
+                        0 => fake.answer("bootstrap", vec![out(1)]),
+                        // `kickstart` fails.
+                        1 => fake.answer("kickstart", vec![out(5)]),
+                        // The service is denied the store.
+                        2 => {
+                            let (dir, pid) = (t.cache(), gone_pid());
+                            on_kickstart(&fake, move |_| {
+                                let st = service::EXIT_PERMISSION;
+                                service::write_exit_record(&dir, pid, st).unwrap();
+                                None
+                            });
+                        }
+                        // Nothing starts.
+                        _ => {}
+                    }
+                    let mut c = client_over(&t, starter(&t, &fake));
+                    errors.push(c.call(&Request::Touch, NOW).unwrap_err());
+                    calls.extend(fake.calls());
+                }
+            }
+            let logged = std::fs::read_to_string(&log).unwrap();
+            assert!(logged.contains("refresh service not available"), "{logged}");
+            assert!(!logged.contains(MARKER), "{logged}");
+            for e in &errors {
+                assert!(!e.contains(MARKER), "{e}");
+            }
+            assert!(
+                errors[0].contains("launchctl bootstrap failed (1)"),
+                "{errors:?}"
+            );
+            assert!(
+                errors[1].contains("launchctl kickstart failed (5)"),
+                "{errors:?}"
+            );
+            assert!(errors[3].contains("did not start"), "{errors:?}");
+            // A start never asks `print`.
+            assert!(calls.iter().all(|c| c[0] != "print"), "{calls:?}");
+        }
+    }
 }

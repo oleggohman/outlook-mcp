@@ -16,7 +16,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::mcp::{client, proto};
+use crate::mcp::{cache, client, proto, service};
 
 /// Label of the agent for the default cache directory; the label of any
 /// other directory is this, a dot and a hash of the directory.
@@ -545,6 +545,144 @@ fn write_plist(path: &Path, text: &str) -> Result<(), String> {
         return Err(fail(path, e));
     }
     Ok(())
+}
+
+/// Starts the service as the LaunchAgent [`Agent`]: the only starter of
+/// `hxprobe mcp` on macOS. What became of a start comes from the exit
+/// record the service writes (`service.exit`), not from `launchctl`.
+#[derive(Debug)]
+pub struct LaunchdStarter {
+    agent: Agent,
+    /// The cache directory of the last start, where its exit record is.
+    dir: Option<PathBuf>,
+    /// When the last start returned.
+    returned: Option<Instant>,
+    /// Until then a `kickstart` that timed out is pending in launchd.
+    pending_until: Option<Instant>,
+    /// How long a `kickstart` that timed out stays pending; tests shorten
+    /// it.
+    pub(crate) throttle: Duration,
+}
+
+impl LaunchdStarter {
+    /// A starter of the agent `label` of the user `uid` whose plist lives
+    /// in `home`, run through `ctl`.
+    pub fn new(label: String, home: PathBuf, uid: u32, ctl: Box<dyn Launchctl>) -> LaunchdStarter {
+        LaunchdStarter {
+            // The log is that of each start's cache directory (`want`).
+            agent: Agent::new(label, home, uid, ctl, PathBuf::new()),
+            dir: None,
+            returned: None,
+            pending_until: None,
+            throttle: Duration::from_secs(THROTTLE_SECS),
+        }
+    }
+
+    /// The plist text of `spec`, its log the `service.log` of its cache
+    /// directory, which the agent's error texts name from now on.
+    fn want(&mut self, spec: &client::StartSpec) -> Result<String, String> {
+        self.agent.log = spec.dir.join(proto::LOG_NAME);
+        plist(
+            &self.agent.label,
+            &spec.program,
+            &spec.args,
+            &self.agent.log,
+        )
+        .map_err(|e| format!("the refresh service could not be started: {e}"))
+    }
+}
+
+/// Clear the exit record of `dir` before a start. One is kept only when
+/// its pid is alive and it was written within [`proto::START_TIMEOUT`]:
+/// that process is still exiting, a `kickstart` now does nothing and no
+/// new record follows, so it is the outcome of this start too. Any other
+/// (a pid that is gone, an old record whose pid was reused, one that
+/// cannot be parsed) is removed.
+fn clear_exit_record(dir: &Path) -> Result<(), String> {
+    let path = dir.join(proto::EXIT_NAME);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Ok(());
+    };
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= proto::START_TIMEOUT);
+    let alive = service::read_exit_record(dir).is_some_and(|(pid, _)| !proto::pid_gone(pid));
+    if fresh && alive {
+        return Ok(());
+    }
+    service::remove_exit_record(dir).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+impl client::Starter for LaunchdStarter {
+    fn start(&mut self, spec: &client::StartSpec) -> Result<(), String> {
+        cache::ensure_dir(&spec.dir)?;
+        // launchd writes to the log; this creates it private and rotates it.
+        drop(
+            client::open_log(&spec.dir)
+                .map_err(|e| format!("{}: {e}", spec.dir.join(proto::LOG_NAME).display()))?,
+        );
+        clear_exit_record(&spec.dir)?;
+        let want = self.want(spec)?;
+        self.dir = Some(spec.dir.clone());
+        let started = self.agent.ensure_started(&want);
+        let now = Instant::now();
+        self.returned = Some(now);
+        if started? == Started::Pending {
+            self.pending_until = Some(now + self.throttle);
+        }
+        Ok(())
+    }
+
+    /// The exit record of the last start; without one `Running` until
+    /// [`proto::SILENT_PEER`] after the start returned, then `Lost`: nothing
+    /// answered and nothing was recorded, so the `kickstart` met an
+    /// instance on its way out, and the client starts again.
+    fn outcome(&mut self) -> client::StartOutcome {
+        let Some(dir) = self.dir.as_deref() else {
+            return client::StartOutcome::Failed("status unknown".into());
+        };
+        match service::read_exit_record(dir) {
+            Some((_, service::EXIT_BUSY)) => client::StartOutcome::Lost,
+            Some((_, service::EXIT_PERMISSION)) => client::StartOutcome::Denied,
+            Some((_, status)) => client::StartOutcome::Failed(format!("exit status: {status}")),
+            None if self
+                .returned
+                .is_some_and(|t| t.elapsed() < proto::SILENT_PEER) =>
+            {
+                client::StartOutcome::Running
+            }
+            None => client::StartOutcome::Lost,
+        }
+    }
+
+    /// Only while a `kickstart` that timed out is pending: a `kickstart` of
+    /// a running job does nothing, so there is nothing else to wait for.
+    fn busy(&mut self) -> bool {
+        match self.pending_until {
+            Some(t) if Instant::now() < t => true,
+            _ => {
+                self.pending_until = None;
+                false
+            }
+        }
+    }
+
+    /// The job runs the program file of this version.
+    fn is_own(&mut self, st: &proto::ServiceStatus) -> bool {
+        st.version == proto::VERSION
+    }
+
+    /// The job has an access of its own, not this process's.
+    fn shares_access(&self) -> bool {
+        false
+    }
+
+    fn view(&mut self, spec: &client::StartSpec) -> Option<proto::AgentView> {
+        let want = self.want(spec).ok()?;
+        Some(self.agent.view(&want))
+    }
 }
 
 #[cfg(test)]
@@ -1386,6 +1524,368 @@ mod tests {
                 "{err}"
             );
             assert!(err.contains(missing.to_str().unwrap()), "{err}");
+        }
+    }
+
+    mod starter {
+        use super::super::*;
+        use super::StubDir;
+        use crate::mcp::client::{StartOutcome, StartSpec, Starter};
+        use crate::mcp::service;
+        use crate::testutil::{fake_ran, fake_timed_out, FakeLaunchctl};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// The spec of a start for the cache directory `c` of `t`, with the
+        /// nine arguments of the client.
+        fn spec(t: &StubDir) -> StartSpec {
+            let dir = t.0.join("c");
+            let mut args: Vec<OsString> = ["service", "--store", "/s/HxStore.hxd", "--cache-dir"]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            args.push(dir.clone().into_os_string());
+            for a in ["--refresh-secs", "900", "--idle-secs", "1800"] {
+                args.push(a.into());
+            }
+            StartSpec {
+                program: PathBuf::from("/p/hxprobe"),
+                args,
+                dir,
+            }
+        }
+
+        /// A starter of the agent `l` of uid 501 in the home of `t`.
+        fn starter(t: &StubDir, fake: &FakeLaunchctl) -> LaunchdStarter {
+            LaunchdStarter::new("l".into(), t.0.clone(), 501, Box::new(fake.clone()))
+        }
+
+        fn verbs(fake: &FakeLaunchctl) -> Vec<String> {
+            fake.calls().into_iter().map(|c| c[0].clone()).collect()
+        }
+
+        /// The pid of a process that existed and is gone.
+        fn gone_pid() -> u32 {
+            let mut c = std::process::Command::new("true").spawn().unwrap();
+            let pid = c.id();
+            c.wait().unwrap();
+            pid
+        }
+
+        fn record(dir: &Path) -> PathBuf {
+            dir.join(proto::EXIT_NAME)
+        }
+
+        /// Write the exit record `pid status` into `dir`, created 0700.
+        fn put_record(dir: &Path, pid: u32, status: i32) {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            service::write_exit_record(dir, pid, status).unwrap();
+        }
+
+        /// Move the modification time of `path` back by `by`.
+        fn age(path: &Path, by: Duration) {
+            let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.set_modified(std::time::SystemTime::now() - by).unwrap();
+        }
+
+        /// Whether the exit record of `dir` was there at the last
+        /// `kickstart`.
+        fn record_seen_at_kickstart(fake: &FakeLaunchctl, dir: &Path) -> Arc<AtomicBool> {
+            let seen = Arc::new(AtomicBool::new(false));
+            let (s, path) = (Arc::clone(&seen), record(dir));
+            fake.on(
+                "kickstart",
+                Box::new(move |_| {
+                    s.store(path.exists(), Ordering::SeqCst);
+                    None
+                }),
+            );
+            seen
+        }
+
+        #[test]
+        fn start_creates_the_cache_dir_and_a_private_log_then_runs_launchctl() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-start");
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            assert!(!spec.dir.exists());
+            starter(&t, &fake).start(&spec).unwrap();
+            let m = std::fs::symlink_metadata(&spec.dir).unwrap();
+            assert!(m.is_dir());
+            assert_eq!(m.mode() & 0o777, 0o700);
+            let log = std::fs::symlink_metadata(spec.dir.join(proto::LOG_NAME)).unwrap();
+            assert!(log.is_file());
+            assert_eq!(log.mode() & 0o777, 0o600);
+            // The plist was missing: written, the old job booted out, the
+            // new one loaded and started.
+            assert_eq!(verbs(&fake), ["bootout", "bootstrap", "kickstart"]);
+        }
+
+        #[test]
+        fn start_rotates_a_large_log() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-rotate");
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            std::fs::create_dir_all(&spec.dir).unwrap();
+            std::fs::set_permissions(&spec.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let log = spec.dir.join(proto::LOG_NAME);
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&log)
+                .unwrap();
+            f.set_len(proto::LOG_ROTATE_BYTES + 1).unwrap();
+            drop(f);
+            starter(&t, &fake).start(&spec).unwrap();
+            assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+            assert_eq!(
+                std::fs::metadata(spec.dir.join(proto::LOG_OLD_NAME))
+                    .unwrap()
+                    .len(),
+                proto::LOG_ROTATE_BYTES + 1
+            );
+        }
+
+        #[test]
+        fn start_writes_the_plist_of_the_spec() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-plist");
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            starter(&t, &fake).start(&spec).unwrap();
+            let log = spec.dir.join(proto::LOG_NAME);
+            let want = plist("l", &spec.program, &spec.args, &log).unwrap();
+            let text = std::fs::read_to_string(plist_path(&t.0, "l")).unwrap();
+            assert_eq!(text, want);
+            assert!(text.contains("<string>/p/hxprobe</string>"), "{text}");
+            assert!(text.contains("<string>--idle-secs</string>"), "{text}");
+            assert!(text.contains(&format!("<string>{}</string>", log.display())));
+            // A second start finds it current: only `kickstart`.
+            starter(&t, &fake).start(&spec).unwrap();
+            assert_eq!(
+                verbs(&fake),
+                ["bootout", "bootstrap", "kickstart", "kickstart"]
+            );
+        }
+
+        #[test]
+        fn start_removes_a_record_whose_pid_is_gone_before_kickstart() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-gone");
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            put_record(&spec.dir, gone_pid(), service::EXIT_PERMISSION);
+            let seen = record_seen_at_kickstart(&fake, &spec.dir);
+            let mut s = starter(&t, &fake);
+            s.start(&spec).unwrap();
+            assert!(!seen.load(Ordering::SeqCst));
+            assert!(!record(&spec.dir).exists());
+            assert_eq!(s.outcome(), StartOutcome::Running);
+        }
+
+        #[test]
+        fn start_keeps_a_fresh_record_of_a_live_pid() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-alive");
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            // That process is still exiting: its record is the outcome of
+            // this start too.
+            put_record(&spec.dir, std::process::id(), service::EXIT_PERMISSION);
+            let seen = record_seen_at_kickstart(&fake, &spec.dir);
+            let mut s = starter(&t, &fake);
+            s.start(&spec).unwrap();
+            assert!(seen.load(Ordering::SeqCst));
+            assert_eq!(s.outcome(), StartOutcome::Denied);
+        }
+
+        #[test]
+        fn start_removes_an_old_record_of_a_live_pid() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-old");
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            // The pid lives again in another process (pid reuse): no false
+            // `Denied` from it.
+            put_record(&spec.dir, std::process::id(), service::EXIT_PERMISSION);
+            age(
+                &record(&spec.dir),
+                proto::START_TIMEOUT + Duration::from_secs(5),
+            );
+            let seen = record_seen_at_kickstart(&fake, &spec.dir);
+            let mut s = starter(&t, &fake);
+            s.start(&spec).unwrap();
+            assert!(!seen.load(Ordering::SeqCst));
+            assert!(!record(&spec.dir).exists());
+            assert_eq!(s.outcome(), StartOutcome::Running);
+        }
+
+        #[test]
+        fn start_removes_a_garbled_record() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-garbled");
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            put_record(&spec.dir, 1, 1);
+            std::fs::write(record(&spec.dir), "garbage\n").unwrap();
+            let seen = record_seen_at_kickstart(&fake, &spec.dir);
+            starter(&t, &fake).start(&spec).unwrap();
+            assert!(!seen.load(Ordering::SeqCst));
+            assert!(!record(&spec.dir).exists());
+        }
+
+        /// The outcome of a start whose `kickstart` leaves the record
+        /// `<gone pid> status`, as a service that exited at once does.
+        fn outcome_of_status(status: i32) -> StartOutcome {
+            let t = StubDir::new(&format!("st-outcome-{status}"));
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            let (dir, pid) = (spec.dir.clone(), gone_pid());
+            fake.on(
+                "kickstart",
+                Box::new(move |_| {
+                    service::write_exit_record(&dir, pid, status).unwrap();
+                    None
+                }),
+            );
+            let mut s = starter(&t, &fake);
+            s.start(&spec).unwrap();
+            s.outcome()
+        }
+
+        #[test]
+        fn outcome_follows_the_exit_record() {
+            let _p = crate::testutil::process_lock();
+            assert_eq!(outcome_of_status(service::EXIT_BUSY), StartOutcome::Lost);
+            assert_eq!(
+                outcome_of_status(service::EXIT_PERMISSION),
+                StartOutcome::Denied
+            );
+            assert_eq!(
+                outcome_of_status(1),
+                StartOutcome::Failed("exit status: 1".into())
+            );
+        }
+
+        #[test]
+        fn outcome_without_a_record_is_running_then_lost_after_the_silent_peer_delay() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-silent");
+            let fake = FakeLaunchctl::new();
+            // The start blocks longer than the delay (launchd's throttle):
+            // the delay counts from its return.
+            fake.on(
+                "kickstart",
+                Box::new(|_| {
+                    thread::sleep(proto::SILENT_PEER + Duration::from_millis(200));
+                    None
+                }),
+            );
+            let mut s = starter(&t, &fake);
+            s.start(&spec(&t)).unwrap();
+            let returned = Instant::now();
+            assert_eq!(s.outcome(), StartOutcome::Running);
+            // The wait is `proto::SILENT_PEER`, the client's restart wait.
+            thread::sleep(proto::SILENT_PEER - Duration::from_millis(300));
+            assert_eq!(s.outcome(), StartOutcome::Running);
+            while returned.elapsed() < proto::SILENT_PEER {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(s.outcome(), StartOutcome::Lost);
+        }
+
+        #[test]
+        fn busy_only_while_a_timed_out_kickstart_is_pending() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-busy");
+            let fake = FakeLaunchctl::new();
+            let mut s = starter(&t, &fake);
+            assert!(!s.busy());
+            s.start(&spec(&t)).unwrap();
+            assert!(!s.busy());
+            assert_eq!(s.throttle, Duration::from_secs(THROTTLE_SECS));
+            s.throttle = Duration::from_millis(300);
+            fake.answer("kickstart", vec![Ok(fake_timed_out())]);
+            s.start(&spec(&t)).unwrap();
+            let calls = fake.calls().len();
+            assert!(s.busy());
+            assert_eq!(s.outcome(), StartOutcome::Running);
+            assert!(s.busy());
+            thread::sleep(Duration::from_millis(350));
+            assert!(!s.busy());
+            // No `launchctl` call while it was pending, nor to tell.
+            assert_eq!(fake.calls().len(), calls);
+        }
+
+        #[test]
+        fn own_services_are_those_of_this_version_and_access_is_not_shared() {
+            let t = StubDir::new("st-own");
+            let mut s = starter(&t, &FakeLaunchctl::new());
+            let st = |version: &str| proto::ServiceStatus {
+                version: version.into(),
+                pid: 4242,
+                ..Default::default()
+            };
+            assert!(s.is_own(&st(proto::VERSION)));
+            assert!(!s.is_own(&st("0.0.1")));
+            assert!(!s.shares_access());
+        }
+
+        #[test]
+        fn a_failed_start_is_the_text_of_the_failed_step() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-fail");
+            let fake = FakeLaunchctl::new();
+            fake.answer(
+                "bootstrap",
+                vec![Ok(fake_ran(1, "", "Bootstrap failed: 1"))],
+            );
+            let spec = spec(&t);
+            let e = starter(&t, &fake).start(&spec).unwrap_err();
+            assert!(
+                e.starts_with(
+                    "the refresh service could not be started: launchctl bootstrap failed (1): \
+                     Bootstrap failed: 1."
+                ),
+                "{e}"
+            );
+            assert!(
+                e.ends_with(&format!(
+                    "Log: {}",
+                    spec.dir.join(proto::LOG_NAME).display()
+                )),
+                "{e}"
+            );
+        }
+
+        #[test]
+        fn view_shows_the_agent_of_the_spec_and_nothing_of_print() {
+            let _p = crate::testutil::process_lock();
+            let t = StubDir::new("st-view");
+            let fake = FakeLaunchctl::new();
+            let spec = spec(&t);
+            let out = super::sample_print("running", Some(4242), "(never exited)");
+            fake.answer("print", vec![Ok(fake_ran(0, &out, super::SECRET))]);
+            let mut s = starter(&t, &fake);
+            let v = s.view(&spec).unwrap();
+            assert_eq!((v.label.as_str(), v.plist), ("l", "missing"));
+            s.start(&spec).unwrap();
+            let v = s.view(&spec).unwrap();
+            assert_eq!(
+                v,
+                proto::AgentView {
+                    label: "l".into(),
+                    plist: "current",
+                    state: "running",
+                    pid: Some(4242),
+                    last_exit_code: None,
+                }
+            );
+            assert!(!format!("{v:?}").contains(super::SECRET), "{v:?}");
         }
     }
 }
