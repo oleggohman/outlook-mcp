@@ -120,6 +120,20 @@ impl Request {
     }
 }
 
+/// The LaunchAgent that runs the service, as `store_status` shows it. Only
+/// fixed words, numbers and the label: nothing of `launchctl print`'s text,
+/// which lists the environment of the login session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentView {
+    pub label: String,
+    /// `missing`, `current` or `differs`.
+    pub plist: &'static str,
+    /// `not installed`, `not loaded`, `loaded`, `running` or `unknown`.
+    pub state: &'static str,
+    pub pid: Option<u32>,
+    pub last_exit_code: Option<i32>,
+}
+
 /// The status reply of the service (to `status`, `touch` and `refresh`).
 /// Only `ok`, `version` and `pid` are required when parsing; every other
 /// key may be missing (a service of another version).

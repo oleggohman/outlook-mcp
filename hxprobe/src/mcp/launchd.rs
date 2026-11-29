@@ -366,6 +366,77 @@ impl Agent {
         }
     }
 
+    /// `bootout` the job (one that is not loaded is fine) and remove the
+    /// plist (a missing file is fine). Idempotent; the message says what
+    /// was removed or that nothing was installed. An error is a plist that
+    /// cannot be removed.
+    pub fn uninstall(&mut self) -> Result<String, String> {
+        let path = self.plist_path();
+        let target = format!("gui/{}/{}", self.uid, self.label);
+        let loaded = matches!(
+            self.ctl.run(&["bootout", &target], RUN_TIMEOUT),
+            Ok(Ran { code: Some(0), .. })
+        );
+        let removed = match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+        };
+        Ok(if loaded || removed {
+            format!(
+                "removed the launch agent {} ({})",
+                self.label,
+                path.display()
+            )
+        } else {
+            format!("the launch agent {} was not installed", self.label)
+        })
+    }
+
+    /// The agent for `store_status`: how its plist compares with `want`
+    /// and what `launchctl print` says. Of the output only the top-level
+    /// `state`, `pid` and `last exit code` are read; nothing else of it
+    /// (it lists the environment, with credentials of other software)
+    /// leaves this function, nor its stderr.
+    pub fn view(&mut self, want: &str) -> proto::AgentView {
+        let path = self.plist_path();
+        let plist = match std::fs::read(&path) {
+            Ok(text) if text == want.as_bytes() => "current",
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing",
+            _ => "differs",
+        };
+        let target = format!("gui/{}/{}", self.uid, self.label);
+        let ran = self.ctl.run(&["print", &target], RUN_TIMEOUT);
+        let mut view = proto::AgentView {
+            label: self.label.clone(),
+            plist,
+            state: "unknown",
+            pid: None,
+            last_exit_code: None,
+        };
+        match ran {
+            Ok(r) if !r.timed_out && r.code == Some(0) => {
+                let p = parse_print(&r.stdout);
+                view.state = if p.state.as_deref() == Some("running") {
+                    "running"
+                } else {
+                    "loaded"
+                };
+                view.pid = p.pid;
+                view.last_exit_code = p.last_exit_code;
+            }
+            Ok(r) if !r.timed_out && r.code == Some(NOT_LOADED) => {
+                view.state = if plist == "missing" {
+                    "not installed"
+                } else {
+                    "not loaded"
+                };
+            }
+            _ => {}
+        }
+        view
+    }
+
     /// Run `launchctl` with `args`; one that cannot be run is an error text.
     fn run(&mut self, args: &[&str], timeout: Duration) -> Result<Ran, String> {
         self.ctl.run(args, timeout).map_err(|e| {
@@ -403,6 +474,46 @@ impl Agent {
             self.log.display()
         )
     }
+}
+
+/// The top-level fields of `launchctl print` that [`Agent::view`] shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Printed {
+    pub state: Option<String>,
+    pub pid: Option<u32>,
+    /// `None` for `(never exited)`.
+    pub last_exit_code: Option<i32>,
+}
+
+/// The top-level `state`, `pid` and `last exit code` of `launchctl print`
+/// output: lines indented by exactly one tab (nested dictionaries have
+/// more), the first of each key. The output "is NOT API" (man page), so
+/// anything else gives no field.
+pub fn parse_print(out: &str) -> Printed {
+    let mut p = Printed::default();
+    for line in out.lines() {
+        let Some(rest) = line.strip_prefix('\t') else {
+            continue;
+        };
+        if rest.starts_with('\t') {
+            continue;
+        }
+        let Some((key, value)) = rest.split_once(" = ") else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "state" if p.state.is_none() => p.state = Some(value.to_string()),
+            "pid" if p.pid.is_none() => p.pid = value.parse().ok(),
+            "last exit code" if p.last_exit_code.is_none() => {
+                // A number, sometimes with its name: `78: EX_CONFIG`.
+                let code = value.split(':').next().unwrap_or("").trim();
+                p.last_exit_code = code.parse().ok();
+            }
+            _ => {}
+        }
+    }
+    p
 }
 
 /// Write `text` to the plist at `path`, mode 0644, through a temporary file
@@ -602,6 +713,88 @@ mod tests {
     fn plist_is_reproducible() {
         let make = || plist(LABEL, Path::new("/p"), &args(&["a", "b"]), Path::new("/l")).unwrap();
         assert_eq!(make().into_bytes(), make().into_bytes());
+    }
+
+    /// Placed in the environment parts of [`sample_print`], the way the
+    /// real output holds credentials of other software.
+    const SECRET: &str = "MARKER-7f3a-secret";
+
+    /// `launchctl print` of a loaded job, shortened, with nested `state`,
+    /// `pid` and `last exit code` lines before the top-level ones.
+    fn sample_print(state: &str, pid: Option<u32>, exit: &str) -> String {
+        let pid = pid.map(|p| format!("\tpid = {p}\n")).unwrap_or_default();
+        format!(
+            "gui/501/l = {{\n\
+             \tactive count = 1\n\
+             \tpath = /Users/u/Library/LaunchAgents/l.plist\n\
+             \ttype = LaunchAgent\n\
+             \tendpoints = {{\n\
+             \t\t\"x\" = {{\n\
+             \t\t\tport = 0x1\n\
+             \t\t}}\n\
+             \t\tstate = active\n\
+             \t\tpid = 999\n\
+             \t}}\n\
+             \tinherited environment = {{\n\
+             \t\tAPI_TOKEN => {SECRET}\n\
+             \t\tstate = {SECRET}\n\
+             \t\tlast exit code = 12\n\
+             \t}}\n\
+             \n\
+             \tstate = {state}\n\
+             \tprogram = /Users/Shared/hxprobe/bin/hxprobe\n\
+             \tenvironment = {{\n\
+             \t\tXPC_SERVICE_NAME => {SECRET}\n\
+             \t}}\n\
+             \n\
+             \tdomain = gui/501 [100005]\n\
+             \truns = 3\n\
+             {pid}\
+             \tlast exit code = {exit}\n\
+             \tforks = 0\n\
+             }}\n"
+        )
+    }
+
+    #[test]
+    fn parse_print_reads_the_top_level_fields() {
+        let p = parse_print(&sample_print("running", Some(4242), "77"));
+        assert_eq!(
+            p,
+            Printed {
+                state: Some("running".into()),
+                pid: Some(4242),
+                last_exit_code: Some(77),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_print_ignores_nested_lines() {
+        // The nested `state = active` and `pid = 999` come first.
+        let p = parse_print(&sample_print("not running", None, "1"));
+        assert_eq!(p.state.as_deref(), Some("not running"));
+        assert_eq!(p.pid, None);
+        assert_eq!(p.last_exit_code, Some(1));
+    }
+
+    #[test]
+    fn parse_print_never_exited_is_no_exit_code() {
+        let p = parse_print(&sample_print("not running", None, "(never exited)"));
+        assert_eq!(p.last_exit_code, None);
+        // A code with its name after it is still read.
+        let p = parse_print(&sample_print("not running", None, "78: EX_CONFIG"));
+        assert_eq!(p.last_exit_code, Some(78));
+    }
+
+    #[test]
+    fn parse_print_of_empty_or_unknown_output_gives_no_field() {
+        assert_eq!(parse_print(""), Printed::default());
+        assert_eq!(
+            parse_print("garbage\n\tno equals here\n\t\tstate = running\n"),
+            Printed::default()
+        );
+        assert_eq!(parse_print("\tpid = many\n"), Printed::default());
     }
 
     /// A temporary directory for stub programs, removed when dropped.
@@ -1017,6 +1210,161 @@ mod tests {
                 err.contains("launchctl bootstrap failed (killed): gone. "),
                 "{err}"
             );
+        }
+
+        fn print() -> Vec<String> {
+            vec!["print".into(), "gui/501/l".into()]
+        }
+
+        #[test]
+        fn uninstall_boots_out_and_removes_the_plist() {
+            let t = StubDir::new("agent-uninstall");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            let msg = agent(&t, &fake).uninstall().unwrap();
+            assert!(msg.contains("removed"), "{msg}");
+            assert!(!plist_path(&t.0, "l").exists());
+            assert_eq!(fake.calls(), vec![out()]);
+            assert_eq!(fake.timeouts(), vec![RUN_TIMEOUT]);
+        }
+
+        #[test]
+        fn uninstall_of_nothing_succeeds_and_says_so() {
+            let t = StubDir::new("agent-uninstall-none");
+            let fake = FakeLaunchctl::new();
+            fake.answer("bootout", vec![ran(NOT_LOADED, "Boot-out failed: 113")]);
+            let msg = agent(&t, &fake).uninstall().unwrap();
+            assert!(msg.contains("was not installed"), "{msg}");
+            assert_eq!(fake.calls(), vec![out()]);
+            // A launchctl that cannot run is the same.
+            fake.answer("bootout", vec![Err("no launchctl".into())]);
+            let msg = agent(&t, &fake).uninstall().unwrap();
+            assert!(msg.contains("was not installed"), "{msg}");
+        }
+
+        #[test]
+        fn uninstall_twice_gives_the_same_result() {
+            let t = StubDir::new("agent-uninstall-twice");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            fake.answer("bootout", vec![ran(0, ""), ran(NOT_LOADED, "")]);
+            let mut a = agent(&t, &fake);
+            assert!(a.uninstall().unwrap().contains("removed"));
+            let second = a.uninstall().unwrap();
+            assert!(second.contains("was not installed"), "{second}");
+            assert_eq!(a.uninstall(), Ok(second));
+            assert!(!plist_path(&t.0, "l").exists());
+        }
+
+        #[test]
+        fn uninstall_of_a_plist_that_cannot_be_removed_is_an_error() {
+            let t = StubDir::new("agent-uninstall-err");
+            // A directory in place of the plist cannot be removed as a file.
+            let path = plist_path(&t.0, "l");
+            std::fs::create_dir_all(&path).unwrap();
+            let fake = FakeLaunchctl::new();
+            let err = agent(&t, &fake).uninstall().unwrap_err();
+            assert!(err.contains(path.to_str().unwrap()), "{err}");
+            assert!(path.exists());
+        }
+
+        fn view_of(t: &StubDir, fake: &FakeLaunchctl) -> proto::AgentView {
+            agent(t, fake).view(WANT)
+        }
+
+        fn printed(code: i32, out: &str) -> Vec<Result<Ran, String>> {
+            vec![Ok(fake_ran(code, out, ""))]
+        }
+
+        #[test]
+        fn view_of_a_running_job() {
+            let t = StubDir::new("agent-view-running");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            let out = super::sample_print("running", Some(4242), "77");
+            fake.answer("print", printed(0, &out));
+            assert_eq!(
+                view_of(&t, &fake),
+                proto::AgentView {
+                    label: "l".into(),
+                    plist: "current",
+                    state: "running",
+                    pid: Some(4242),
+                    last_exit_code: Some(77),
+                }
+            );
+            assert_eq!(fake.calls(), vec![print()]);
+            assert_eq!(fake.timeouts(), vec![RUN_TIMEOUT]);
+        }
+
+        #[test]
+        fn view_of_a_loaded_job_that_does_not_run() {
+            let t = StubDir::new("agent-view-loaded");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            let out = super::sample_print("not running", None, "(never exited)");
+            fake.answer("print", printed(0, &out));
+            let v = view_of(&t, &fake);
+            assert_eq!((v.state, v.pid, v.last_exit_code), ("loaded", None, None));
+            // A pid printed with another state is still shown.
+            let out = super::sample_print("spawn scheduled", Some(5), "1");
+            fake.answer("print", printed(0, &out));
+            let v = view_of(&t, &fake);
+            assert_eq!(
+                (v.state, v.pid, v.last_exit_code),
+                ("loaded", Some(5), Some(1))
+            );
+        }
+
+        #[test]
+        fn view_of_an_unloaded_job() {
+            let t = StubDir::new("agent-view-113");
+            let fake = FakeLaunchctl::new();
+            fake.answer("print", printed(NOT_LOADED, "Could not find service"));
+            let v = view_of(&t, &fake);
+            assert_eq!((v.plist, v.state), ("missing", "not installed"));
+            install(&t, "<plist>old</plist>\n");
+            let v = view_of(&t, &fake);
+            assert_eq!((v.plist, v.state), ("differs", "not loaded"));
+            install(&t, WANT);
+            let v = view_of(&t, &fake);
+            assert_eq!((v.plist, v.state, v.pid), ("current", "not loaded", None));
+        }
+
+        #[test]
+        fn view_of_another_status_is_unknown() {
+            let t = StubDir::new("agent-view-unknown");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            let out = super::sample_print("running", Some(1), "0");
+            fake.answer("print", printed(1, &out));
+            let v = view_of(&t, &fake);
+            assert_eq!((v.state, v.pid, v.last_exit_code), ("unknown", None, None));
+            fake.answer("print", vec![Ok(fake_timed_out())]);
+            assert_eq!(view_of(&t, &fake).state, "unknown");
+            fake.answer("print", vec![Err("no launchctl".into())]);
+            assert_eq!(view_of(&t, &fake).state, "unknown");
+        }
+
+        #[test]
+        fn view_holds_nothing_of_the_environment() {
+            let t = StubDir::new("agent-view-secret");
+            install(&t, WANT);
+            let fake = FakeLaunchctl::new();
+            let cases = [
+                (0, "running"),
+                (0, "not running"),
+                (0, super::SECRET),
+                (NOT_LOADED, ""),
+                (3, ""),
+            ];
+            for (code, state) in cases {
+                let out = super::sample_print(state, Some(7), super::SECRET);
+                let err = format!("err {}", super::SECRET);
+                fake.answer("print", vec![Ok(fake_ran(code, &out, &err))]);
+                let v = view_of(&t, &fake);
+                assert!(!format!("{v:?}").contains(super::SECRET), "{v:?}");
+            }
         }
 
         #[test]
