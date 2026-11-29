@@ -2049,8 +2049,9 @@ fn bootout_once(d: &Dir) -> String {
 /// The label of the launch agent of `cache` with `HOME` in `d`.
 #[cfg(target_os = "macos")]
 fn label_of(d: &Dir, cache: &std::path::Path) -> String {
-    let default = d.0.join("Library/Caches/hxprobe-mcp");
-    hxprobe::mcp::launchd::label(cache, Some(&default))
+    use hxprobe::mcp::launchd;
+    let default = launchd::normal_dir(&d.0.join("Library/Caches/hxprobe-mcp")).unwrap();
+    launchd::label(&launchd::normal_dir(cache).unwrap(), Some(&default))
 }
 
 /// Run `hxprobe service --uninstall --cache-dir <cache>` with `HOME` in
@@ -2166,6 +2167,41 @@ fn uninstall_with_a_relative_cache_dir_removes_the_plist_of_the_server() {
         calls.contains(&format!("bootout gui/{uid}/{label}\n")),
         "{calls}"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn uninstall_with_another_spelling_of_the_cache_dir_removes_the_plist_of_the_server() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    // The server gets the cache directory of `d` through a link, the
+    // uninstall its resolved path with a trailing slash.
+    std::os::unix::fs::symlink(".", d.0.join("link")).unwrap();
+    let cache = d.0.join("link").join("c");
+    let ctl = stub_launchctl(&d, &kickstart_starts_the_service(&d));
+    let mut m = spawn_mcp_with(&d, &d.store(), &cache, &[], |cmd| {
+        cmd.env("HXPROBE_TEST_START", "launchd")
+            .env("HXPROBE_TEST_LAUNCHCTL", &ctl);
+    });
+    let st = m.tool("store_status");
+    assert_eq!(st["service"]["running"], true, "{st}\n{}", m.log());
+    assert_eq!(m.close().code(), Some(0), "{}", m.log());
+    let label = label_of(&d, &cache);
+    assert_eq!(
+        plists(&d),
+        vec![hxprobe::mcp::launchd::plist_path(&d.0, &label)]
+    );
+
+    let resolved = std::fs::canonicalize(&d.0).unwrap();
+    let spelled = format!("{}/c/", resolved.display());
+    let (st, _, err) = uninstall(&d, &ctl, std::path::Path::new(&spelled), |_| {});
+    assert_eq!(st.code(), Some(0), "{err}");
+    assert!(err.contains("removed the launch agent"), "{err}");
+    assert!(err.contains(&label), "{err}");
+    assert!(plists(&d).is_empty(), "{:?}", plists(&d));
 }
 
 #[cfg(not(target_os = "macos"))]

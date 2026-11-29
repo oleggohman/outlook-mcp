@@ -386,7 +386,8 @@ client session) only reads that database.
 * **A launch agent starts it on macOS.** The server never starts the service
   as its own child there. It installs a per-user launch agent,
   `io.github.oleggohman.hxprobe.service` (for another `--cache-dir` that
-  label plus `.` and 16 hex digits), as
+  label plus `.` and 16 hex digits, a hash of the resolved path of the
+  directory), as
   `~/Library/LaunchAgents/<label>.plist`, and asks launchd to start it
   (`launchctl kickstart`) whenever a call finds no service. The agent runs
   on demand only: it is not started at login and not restarted after an
@@ -627,7 +628,10 @@ status 2.
    ```
 
    For a server registered with `--cache-dir`, pass the same
-   `--cache-dir` to both commands.
+   `--cache-dir` to both commands. `--uninstall` resolves the directory
+   as the server does before it derives the label of the agent, so a
+   relative path, a trailing slash or a path through a symbolic link names
+   the same agent, also when the directory is already gone.
 2. Remove the plugin, or the MCP registration, from each client.
 3. Remove the program and the cache:
 

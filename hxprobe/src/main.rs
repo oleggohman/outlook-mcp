@@ -1246,15 +1246,18 @@ fn this_start_mode() -> Result<StartMode, String> {
     return start_mode(None, None);
 }
 
-/// The label of the launch agent of `cache_dir`, made absolute first, as
-/// [`hxprobe::mcp::launchd::label`] needs; the default cache directory has
-/// the unhashed label.
+/// The label of the launch agent of `cache_dir`, normalised first
+/// ([`hxprobe::mcp::launchd::normal_dir`]), so `hxprobe mcp` and
+/// `hxprobe service --uninstall` name the same agent however the
+/// directory is spelled; the default cache directory has the unhashed
+/// label.
 #[cfg(target_os = "macos")]
 fn agent_label(cache_dir: &Path) -> Result<String, String> {
+    use hxprobe::mcp::launchd;
     let dir =
-        std::path::absolute(cache_dir).map_err(|e| format!("{}: {e}", cache_dir.display()))?;
-    let default = cache_dir_or_default(None).and_then(|d| std::path::absolute(d).ok());
-    Ok(hxprobe::mcp::launchd::label(&dir, default.as_deref()))
+        launchd::normal_dir(cache_dir).map_err(|e| format!("{}: {e}", cache_dir.display()))?;
+    let default = cache_dir_or_default(None).and_then(|d| launchd::normal_dir(&d).ok());
+    Ok(launchd::label(&dir, default.as_deref()))
 }
 
 /// A starter of the launch agent of `cache_dir` run through `launchctl`:
@@ -1913,9 +1916,53 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn agent_label_is_the_same_for_every_spelling_of_a_cache_dir() {
+        use hxprobe::mcp::launchd;
+        let base = env::temp_dir().join(format!("hxprobe-main-label-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real/c")).unwrap();
+        std::os::unix::fs::symlink("real", base.join("link")).unwrap();
+        let text = base.to_str().unwrap();
+        let want = agent_label(&base.join("real/c")).unwrap();
+        assert_ne!(want, launchd::LABEL);
+        for spelled in [
+            format!("{text}/real/c/"),
+            format!("{text}/link/c"),
+            format!("{text}/real/./c"),
+            format!("{text}/real/x/../c"),
+        ] {
+            assert_eq!(
+                agent_label(Path::new(&spelled)),
+                Ok(want.clone()),
+                "{spelled}"
+            );
+        }
+        // A directory that is gone has the label it had.
+        std::fs::remove_dir_all(base.join("real/c")).unwrap();
+        assert_eq!(agent_label(&base.join("link/c/")), Ok(want.clone()));
+        assert_ne!(agent_label(&base.join("real/d")), Ok(want));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn agent_label_of_the_default_cache_dir_is_unhashed_however_spelled() {
+        use hxprobe::mcp::launchd;
+        let Some(default) = cache_dir_or_default(None) else {
+            return;
+        };
+        let spelled = format!("{}/./", default.display());
+        assert_eq!(
+            agent_label(Path::new(&spelled)),
+            Ok(launchd::LABEL.to_string())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn agent_label_makes_a_relative_cache_dir_absolute() {
         use hxprobe::mcp::launchd;
-        let default = cache_dir_or_default(None).map(|d| std::path::absolute(d).unwrap());
+        let default = cache_dir_or_default(None).map(|d| launchd::normal_dir(&d).unwrap());
         let abs = env::current_dir().unwrap().join("rel-cache");
         let want = launchd::label(&abs, default.as_deref());
         assert_eq!(agent_label(Path::new("rel-cache")), Ok(want.clone()));

@@ -28,8 +28,39 @@ pub const LABEL: &str = "io.github.oleggohman.hxprobe.service";
 /// the key set to 1 (Task 1b spike: at most 1.03 s; 0 is raised to 1).
 pub const THROTTLE_SECS: u64 = 1;
 
-/// The label of the agent for `cache_dir`, an absolute path:
-/// [`LABEL`] for `default_dir`, otherwise [`LABEL`], a dot and the FNV-1a
+/// `dir` as [`label`] takes it, the same for every spelling of one
+/// directory: absolute, without `.`, `..` and a trailing slash, the links
+/// in it resolved. The longest part that exists is resolved by the file
+/// system and the rest appended, so a directory that is gone (as for
+/// `--uninstall` after its removal) keeps the path it had. An error is a
+/// path that cannot be made absolute (an empty one).
+pub fn normal_dir(dir: &Path) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    let abs = std::path::absolute(dir)?;
+    let parts: Vec<Component> = abs.components().collect();
+    let mut n = parts.len();
+    let mut out = loop {
+        let head: PathBuf = parts[..n].iter().collect();
+        match std::fs::canonicalize(&head) {
+            Ok(real) => break real,
+            Err(_) if n > 1 => n -= 1,
+            Err(_) => break head,
+        }
+    };
+    for part in &parts[n..] {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    Ok(out)
+}
+
+/// The label of the agent for `cache_dir`, a path from [`normal_dir`] (as
+/// is `default_dir`): [`LABEL`] for `default_dir`, otherwise [`LABEL`], a dot and the FNV-1a
 /// 64 hash of the bytes of the path in 16 lowercase hex digits.
 pub fn label(cache_dir: &Path, default_dir: Option<&Path>) -> String {
     if default_dir == Some(cache_dir) {
@@ -812,6 +843,82 @@ mod tests {
             label(Path::new("a"), None),
             format!("{LABEL}.af63dc4c8601ec8c")
         );
+    }
+
+    #[test]
+    fn normal_dir_drops_a_trailing_slash_and_dot_components() {
+        let t = StubDir::new("norm-slash");
+        let c = t.0.join("c");
+        std::fs::create_dir(&c).unwrap();
+        let want = std::fs::canonicalize(&c).unwrap();
+        let text = c.to_str().unwrap();
+        for spelled in [
+            text.to_string(),
+            format!("{text}/"),
+            format!("{text}/."),
+            format!("{}/./c", t.0.display()),
+            format!("{}//c//", t.0.display()),
+        ] {
+            assert_eq!(normal_dir(Path::new(&spelled)).unwrap(), want, "{spelled}");
+        }
+        assert_eq!(normal_dir(Path::new("/")).unwrap(), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn normal_dir_resolves_a_symlinked_ancestor() {
+        let t = StubDir::new("norm-link");
+        std::fs::create_dir_all(t.0.join("real/c")).unwrap();
+        std::os::unix::fs::symlink("real", t.0.join("link")).unwrap();
+        let want = std::fs::canonicalize(&t.0).unwrap().join("real/c");
+        assert_eq!(normal_dir(&t.0.join("link/c")).unwrap(), want);
+        assert_eq!(normal_dir(&t.0.join("real/c")).unwrap(), want);
+        assert_eq!(normal_dir(&want).unwrap(), want);
+    }
+
+    #[test]
+    fn normal_dir_of_a_missing_directory_is_what_it_was_while_it_existed() {
+        let t = StubDir::new("norm-gone");
+        std::fs::create_dir_all(t.0.join("real/c/deep")).unwrap();
+        std::os::unix::fs::symlink("real", t.0.join("link")).unwrap();
+        let spelled = t.0.join("link/c/deep/");
+        let before = normal_dir(&spelled).unwrap();
+        assert_eq!(
+            before,
+            std::fs::canonicalize(&t.0).unwrap().join("real/c/deep")
+        );
+        std::fs::remove_dir_all(t.0.join("real/c")).unwrap();
+        assert_eq!(normal_dir(&spelled).unwrap(), before);
+    }
+
+    #[test]
+    fn normal_dir_resolves_parent_components() {
+        let t = StubDir::new("norm-parent");
+        std::fs::create_dir_all(t.0.join("real/a")).unwrap();
+        std::os::unix::fs::symlink("real", t.0.join("link")).unwrap();
+        let real = std::fs::canonicalize(&t.0).unwrap().join("real");
+        // Through a directory that exists, and through ones that do not.
+        assert_eq!(
+            normal_dir(&t.0.join("link/a/../c")).unwrap(),
+            real.join("c")
+        );
+        assert_eq!(
+            normal_dir(&t.0.join("link/no/such/../../c")).unwrap(),
+            real.join("c")
+        );
+        assert_eq!(
+            normal_dir(&t.0.join("link/no/../../real/c")).unwrap(),
+            real.join("c")
+        );
+    }
+
+    #[test]
+    fn normal_dir_makes_a_relative_path_absolute() {
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(
+            normal_dir(Path::new("no-such-dir/x/")).unwrap(),
+            cwd.join("no-such-dir/x")
+        );
+        assert!(normal_dir(Path::new("")).is_err());
     }
 
     #[test]

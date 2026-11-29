@@ -11,7 +11,8 @@ All notable changes to this project are listed here. The format follows
 - On macOS the MCP server starts the refresh service through a per-user
   launch agent, `io.github.oleggohman.hxprobe.service` in
   `~/Library/LaunchAgents` (another `--cache-dir` gets that label plus a
-  hash of the directory). The first call that needs a start installs and
+  hash of the resolved path of the directory, the same for every spelling
+  of it). The first call that needs a start installs and
   loads it, and a later start repairs a plist that is missing or differs;
   the job runs on demand only, with no `RunAtLoad` and no `KeepAlive`, and
   still exits after `--idle-secs`. macOS shows a "Background Items Added"
