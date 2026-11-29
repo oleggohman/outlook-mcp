@@ -906,6 +906,10 @@ usage:
   hxprobe service --stop [--cache-dir <dir>]
                                      stop the running service (any version) and
                                      wait until it is gone
+  hxprobe service --uninstall [--cache-dir <dir>]
+                                     macOS: remove the launch agent of the cache
+                                     directory (bootout and delete its plist);
+                                     a running service is left to --stop
   hxprobe --version                  print the version
 
 Work on a snapshot, not the live store: Outlook holds HxStore.lock and
@@ -1133,6 +1137,8 @@ enum ServiceAction {
     Status,
     /// `--stop`: stop the running service.
     Stop,
+    /// `--uninstall`: remove the launch agent of the cache directory.
+    Uninstall,
 }
 
 /// Options of `hxprobe service`; `None` where not given.
@@ -1165,14 +1171,14 @@ fn parse_service_options(args: &[String]) -> Result<ServiceOptions, String> {
                     o.idle_secs = Some(n);
                 }
             }
-            "--status" | "--stop" => {
+            "--status" | "--stop" | "--uninstall" => {
                 if o.action != ServiceAction::Run {
-                    return Err("--status and --stop exclude each other".into());
+                    return Err("--status, --stop and --uninstall exclude each other".into());
                 }
-                o.action = if a == "--status" {
-                    ServiceAction::Status
-                } else {
-                    ServiceAction::Stop
+                o.action = match a.as_str() {
+                    "--status" => ServiceAction::Status,
+                    "--stop" => ServiceAction::Stop,
+                    _ => ServiceAction::Uninstall,
                 };
             }
             other => return Err(format!("unknown service option {other:?}")),
@@ -1181,7 +1187,7 @@ fn parse_service_options(args: &[String]) -> Result<ServiceOptions, String> {
     if o.action != ServiceAction::Run
         && (o.store.is_some() || o.refresh_secs.is_some() || o.idle_secs.is_some())
     {
-        return Err("--status and --stop take only --cache-dir".into());
+        return Err("--status, --stop and --uninstall take only --cache-dir".into());
     }
     Ok(o)
 }
@@ -1277,8 +1283,38 @@ fn launchd_starter(
     ))
 }
 
-/// `hxprobe service --status` and `--stop`: messages on stderr, the
-/// status on stdout; exit 0 on success, 1 otherwise.
+/// `bootout` the launch agent of `cache_dir` and remove its plist: a job
+/// that is not loaded and a missing plist are fine. A service that launchd
+/// does not run is left alone (`--stop` ends it). In a debug build
+/// `HXPROBE_TEST_LAUNCHCTL` names the `launchctl` program, as for
+/// `hxprobe mcp`.
+#[cfg(target_os = "macos")]
+fn uninstall_agent(cache_dir: &Path) -> Result<String, String> {
+    use hxprobe::mcp::{launchd, proto};
+    #[cfg(debug_assertions)]
+    let test_launchctl = env::var_os("HXPROBE_TEST_LAUNCHCTL").map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    let test_launchctl = None;
+    let StartMode::Launchd(program) = start_mode(None, test_launchctl)? else {
+        unreachable!("no test start mode was given")
+    };
+    let home = env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or("HOME is not set; there is no launch agent")?;
+    // SAFETY: getuid() has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    launchd::Agent::new(
+        agent_label(cache_dir)?,
+        PathBuf::from(home),
+        uid,
+        Box::new(launchd::SystemLaunchctl::new(program)),
+        cache_dir.join(proto::LOG_NAME),
+    )
+    .uninstall()
+}
+
+/// `hxprobe service --status`, `--stop` and `--uninstall`: messages on
+/// stderr, the status on stdout; exit 0 on success, 1 otherwise.
 fn cmd_service_client(action: ServiceAction, cache_dir: Option<PathBuf>) -> ! {
     use hxprobe::mcp::service;
     use std::io::Write;
@@ -1304,6 +1340,15 @@ fn cmd_service_client(action: ServiceAction, cache_dir: Option<PathBuf>) -> ! {
             }
             Err(e) => fail(&e),
         },
+        #[cfg(target_os = "macos")]
+        ServiceAction::Uninstall => match uninstall_agent(&dir) {
+            Ok(msg) => {
+                let _ = writeln!(std::io::stderr(), "hxprobe service: {msg}");
+            }
+            Err(e) => fail(&e),
+        },
+        #[cfg(not(target_os = "macos"))]
+        ServiceAction::Uninstall => fail("launch agents exist only on macOS"),
         ServiceAction::Run => unreachable!("not a client command"),
     }
     std::process::exit(0);
@@ -1767,6 +1812,54 @@ mod tests {
         tmp.commit(out, true).unwrap();
         assert_eq!(std::fs::read(out).unwrap(), b"new export");
         assert_eq!(d.files(), ["out.db"]);
+    }
+
+    fn service_args(args: &[&str]) -> Result<ServiceOptions, String> {
+        parse_service_options(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn service_uninstall_alone_and_with_a_cache_dir() {
+        let o = service_args(&["--uninstall"]).unwrap();
+        assert_eq!(o.action, ServiceAction::Uninstall);
+        assert_eq!(o.cache_dir, None);
+        let o = service_args(&["--uninstall", "--cache-dir", "/c"]).unwrap();
+        assert_eq!(o.action, ServiceAction::Uninstall);
+        assert_eq!(o.cache_dir, Some(PathBuf::from("/c")));
+        let o = service_args(&["--cache-dir", "/c", "--uninstall"]).unwrap();
+        assert_eq!(o.action, ServiceAction::Uninstall);
+    }
+
+    #[test]
+    fn service_uninstall_excludes_status_and_stop() {
+        for args in [
+            &["--uninstall", "--status"][..],
+            &["--status", "--uninstall"],
+            &["--uninstall", "--stop"],
+            &["--stop", "--uninstall"],
+            &["--uninstall", "--uninstall"],
+        ] {
+            let e = service_args(args).unwrap_err();
+            assert!(e.contains("exclude each other"), "{args:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn service_uninstall_takes_only_a_cache_dir() {
+        for args in [
+            &["--uninstall", "--store", "/s"][..],
+            &["--uninstall", "--refresh-secs", "5"],
+            &["--idle-secs", "5", "--uninstall"],
+        ] {
+            let e = service_args(args).unwrap_err();
+            assert!(e.contains("take only --cache-dir"), "{args:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn service_install_is_an_unknown_option() {
+        let e = service_args(&["--install"]).unwrap_err();
+        assert_eq!(e, "unknown service option \"--install\"");
     }
 
     #[cfg(target_os = "macos")]

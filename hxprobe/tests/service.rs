@@ -466,14 +466,16 @@ fn a_service_that_exits_0_leaves_no_exit_record() {
 #[test]
 fn usage_errors_exit_2() {
     let _s = serial();
-    // `spawn_service` always passes `--store`, which `--status` and
-    // `--stop` do not take.
+    // `spawn_service` always passes `--store`, which `--status`, `--stop`
+    // and `--uninstall` do not take.
     for args in [
         &["--bogus"][..],
         &["--idle-secs", "soon"],
         &["--idle-secs"],
         &["--status"],
         &["--stop"],
+        &["--uninstall"],
+        &["--install"],
     ] {
         let d = Dir::new();
         let mut svc = spawn_service(&d, args, &[]);
@@ -1886,6 +1888,12 @@ fn stop_with_a_server_kept_open_and_the_next_call_starts_a_new_service() {
 /// other verb exits 0. Never the real `/bin/launchctl`.
 #[cfg(target_os = "macos")]
 fn stub_launchctl(d: &Dir, kickstart: &str) -> PathBuf {
+    stub_launchctl_with(d, kickstart, "exit 0")
+}
+
+/// [`stub_launchctl`] whose `bootout` runs `bootout` (shell code).
+#[cfg(target_os = "macos")]
+fn stub_launchctl_with(d: &Dir, kickstart: &str, bootout: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = d.0.join("launchctl");
     let script = format!(
@@ -1893,6 +1901,7 @@ fn stub_launchctl(d: &Dir, kickstart: &str) -> PathBuf {
          echo \"$*\" >> '{calls}'\n\
          case \"$1\" in\n\
          kickstart) {kickstart} ;;\n\
+         bootout) {bootout} ;;\n\
          print) exit 113 ;;\n\
          *) exit 0 ;;\n\
          esac\n",
@@ -2022,4 +2031,149 @@ fn mcp_with_launchd_test_start_and_no_launchctl_exits_1() {
     assert!(log.contains("HXPROBE_TEST_LAUNCHCTL"), "{log}");
     assert!(plists(&d).is_empty());
     assert!(!d.cache().join(LOCK_NAME).exists());
+}
+
+// --- `service --uninstall` ---
+
+/// The `bootout` of [`stub_launchctl_with`] of a loaded job: the first call
+/// boots it out (exit 0), every later one finds nothing (exit 113).
+#[cfg(target_os = "macos")]
+fn bootout_once(d: &Dir) -> String {
+    let marker = d.0.join("booted-out");
+    format!(
+        "if [ -e '{m}' ]; then exit 113; fi; : > '{m}'; exit 0",
+        m = marker.display()
+    )
+}
+
+/// The label of the launch agent of `cache` with `HOME` in `d`.
+#[cfg(target_os = "macos")]
+fn label_of(d: &Dir, cache: &std::path::Path) -> String {
+    let default = d.0.join("Library/Caches/hxprobe-mcp");
+    hxprobe::mcp::launchd::label(cache, Some(&default))
+}
+
+/// Run `hxprobe service --uninstall --cache-dir <cache>` with `HOME` in
+/// `d`, the stub `launchctl` at `ctl` and `configure` applied.
+#[cfg(target_os = "macos")]
+fn uninstall(
+    d: &Dir,
+    ctl: &std::path::Path,
+    cache: &std::path::Path,
+    configure: impl FnOnce(&mut Command),
+) -> (ExitStatus, String, String) {
+    run_with(
+        &[
+            "service",
+            "--uninstall",
+            "--cache-dir",
+            cache.to_str().unwrap(),
+        ],
+        |cmd| {
+            cmd.env("HOME", &d.0)
+                .env("HXPROBE_TEST_LAUNCHCTL", ctl)
+                .env_remove("HXPROBE_TEST_START");
+            configure(cmd);
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn uninstall_boots_out_and_removes_the_plist_then_finds_nothing() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    let ctl = stub_launchctl_with(&d, "exit 0", &bootout_once(&d));
+    let label = label_of(&d, &d.cache());
+    let plist = hxprobe::mcp::launchd::plist_path(&d.0, &label);
+    std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+    std::fs::write(&plist, "<plist/>").unwrap();
+
+    let (st, out, err) = uninstall(&d, &ctl, &d.cache(), |_| {});
+    assert_eq!(st.code(), Some(0), "{err}");
+    assert_eq!(out, "");
+    assert!(err.contains("removed the launch agent"), "{err}");
+    assert!(err.contains(&label), "{err}");
+    assert!(!plist.exists());
+    // SAFETY: getuid() has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    assert_eq!(launchctl_calls(&d), format!("bootout gui/{uid}/{label}\n"));
+    // Nothing else is created: no cache directory.
+    assert!(!d.cache().exists());
+
+    let (st, _, err) = uninstall(&d, &ctl, &d.cache(), |_| {});
+    assert_eq!(st.code(), Some(0), "{err}");
+    assert!(err.contains("was not installed"), "{err}");
+    assert_eq!(launchctl_calls(&d).lines().count(), 2);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn uninstall_never_contacts_the_service() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    let ctl = stub_launchctl(&d, "exit 0");
+    let svc = spawn_service(&d, &[], &[]);
+    answering(&d);
+    let (st, _, err) = uninstall(&d, &ctl, &d.cache(), |_| {});
+    assert_eq!(st.code(), Some(0), "{err}");
+    let v = request(&d, &Request::Status).unwrap();
+    assert_eq!(v["pid"], svc.pid());
+    assert!(!d.log().contains("shutdown requested"), "{}", d.log());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn uninstall_with_a_relative_cache_dir_removes_the_plist_of_the_server() {
+    if !test_hooks() {
+        return;
+    }
+    let _s = serial();
+    let d = Dir::new();
+    // The working directory reads back resolved (`/var` is `/private/var`):
+    // the server gets the same, resolved, absolute path.
+    let cache = std::fs::canonicalize(&d.0).unwrap().join("c");
+    let ctl = stub_launchctl(&d, &kickstart_starts_the_service(&d));
+    let mut m = spawn_mcp_with(&d, &d.store(), &cache, &[], |cmd| {
+        cmd.env("HXPROBE_TEST_START", "launchd")
+            .env("HXPROBE_TEST_LAUNCHCTL", &ctl);
+    });
+    let st = m.tool("store_status");
+    assert_eq!(st["service"]["running"], true, "{st}\n{}", m.log());
+    assert_eq!(m.close().code(), Some(0), "{}", m.log());
+    let label = label_of(&d, &cache);
+    assert_eq!(
+        plists(&d),
+        vec![hxprobe::mcp::launchd::plist_path(&d.0, &label)]
+    );
+
+    let (st, _, err) = uninstall(&d, &ctl, std::path::Path::new("c"), |cmd| {
+        cmd.current_dir(&d.0);
+    });
+    assert_eq!(st.code(), Some(0), "{err}");
+    assert!(err.contains(&label), "{err}");
+    assert!(plists(&d).is_empty(), "{:?}", plists(&d));
+    // SAFETY: getuid() has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let calls = launchctl_calls(&d);
+    assert!(
+        calls.contains(&format!("bootout gui/{uid}/{label}\n")),
+        "{calls}"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn uninstall_elsewhere_exits_1() {
+    let _s = serial();
+    let d = Dir::new();
+    let (st, _, err, _) = client(&d, "--uninstall");
+    assert_eq!(st.code(), Some(1), "{err}");
+    assert!(err.contains("launch agents exist only on macOS"), "{err}");
 }
