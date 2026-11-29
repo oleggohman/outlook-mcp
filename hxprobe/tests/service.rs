@@ -17,7 +17,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use hxprobe::mcp::client::Client;
-use hxprobe::mcp::proto::{self, ExchangeError, Refresher, Request, LOCK_NAME, SOCKET_NAME};
+use hxprobe::mcp::proto::{
+    self, ExchangeError, Refresher, Request, EXIT_NAME, LOCK_NAME, SOCKET_NAME,
+};
 use serde_json::Value;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -371,6 +373,7 @@ fn second_service_on_the_same_directory_exits_75() {
         .collect();
     assert_eq!(lost.len(), 1, "{log}");
     assert!(lost[0].contains("another service holds the lock"), "{log}");
+    assert_eq!(exit_record(&d), Some(format!("{} 75\n", second.pid())));
 }
 
 #[test]
@@ -391,6 +394,9 @@ fn unreadable_store_exits_77_with_one_log_line() {
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(log.contains("permission"), "{log}");
     assert!(!d.sock().exists());
+    // The store can be examined, so the service made the cache directory
+    // before it found the store unreadable.
+    assert_eq!(exit_record(&d), Some(format!("{} 77\n", svc.pid())));
 }
 
 #[test]
@@ -409,6 +415,52 @@ fn start_errors_exit_1() {
     let mut svc = spawn_service(&d, &[], &[]);
     assert_eq!(svc.exit(Duration::from_secs(5)).code(), Some(1));
     assert!(d.log().contains("not a directory"), "{}", d.log());
+}
+
+/// The exit record `<cache>/service.exit`, when there is one.
+fn exit_record(d: &Dir) -> Option<String> {
+    std::fs::read_to_string(d.cache().join(EXIT_NAME)).ok()
+}
+
+/// A private cache directory made by the test, as the service makes it.
+fn make_cache(d: &Dir) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(d.cache())
+        .unwrap();
+}
+
+#[test]
+fn start_error_with_a_cache_directory_leaves_an_exit_record() {
+    let _s = serial();
+    let d = Dir::new();
+    make_cache(&d);
+    std::fs::remove_file(d.store()).unwrap();
+    let mut svc = spawn_service(&d, &[], &[]);
+    assert_eq!(svc.exit(Duration::from_secs(5)).code(), Some(1));
+    assert_eq!(exit_record(&d), Some(format!("{} 1\n", svc.pid())));
+}
+
+#[test]
+fn a_service_that_starts_removes_an_old_exit_record() {
+    let _s = serial();
+    let d = Dir::new();
+    make_cache(&d);
+    std::fs::write(d.cache().join(EXIT_NAME), b"12345 77\n").unwrap();
+    let _svc = spawn_service(&d, &[], &[]);
+    answering(&d);
+    assert_eq!(exit_record(&d), None);
+}
+
+#[test]
+fn a_service_that_exits_0_leaves_no_exit_record() {
+    let _s = serial();
+    let d = Dir::new();
+    let mut svc = spawn_service(&d, &["--idle-secs", "1"], &[]);
+    assert_eq!(svc.exit(Duration::from_secs(20)).code(), Some(0));
+    assert!(d.cache().is_dir());
+    assert_eq!(exit_record(&d), None);
 }
 
 #[test]

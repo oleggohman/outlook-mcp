@@ -30,6 +30,9 @@ pub const SOCKET_NAME: &str = "service.sock";
 pub const LOCK_NAME: &str = "service.lock";
 pub const LOG_NAME: &str = "service.log";
 pub const LOG_OLD_NAME: &str = "service.log.1";
+/// The exit record: `<pid> <status>` of a service that exited with a
+/// status other than 0 (see `service::write_exit_record`).
+pub const EXIT_NAME: &str = "service.exit";
 
 /// Longest request line, in bytes, without its newline.
 pub const MAX_REQUEST_BYTES: usize = 4096;

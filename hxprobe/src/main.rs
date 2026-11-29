@@ -1242,8 +1242,10 @@ fn spawn_signal_thread(set: libc::sigset_t, stop: hxprobe::mcp::service::Stop) {
 /// or the removal of its socket. Exit status 0 then; 1 when it cannot
 /// start, 2 on a usage error, 75 when another service holds the
 /// directory's `service.lock`, 77 when the store (or the default profile
-/// directory) cannot be examined or read for lack of permission. With
-/// `--status` or `--stop`, see [`cmd_service_client`].
+/// directory) cannot be examined or read for lack of permission. A status
+/// other than 0 is also written to `<cache dir>/service.exit` when that
+/// directory exists. With `--status` or `--stop`, see
+/// [`cmd_service_client`].
 fn cmd_service(args: &[String]) {
     use hxprobe::mcp::service::{self, CacheBackend, Core, InstanceLock, LockError, Stop};
     use hxprobe::mcp::{self, cache, log, proto};
@@ -1266,9 +1268,21 @@ fn cmd_service(args: &[String]) {
     // SAFETY: umask() has no preconditions and cannot fail.
     unsafe { libc::umask(0o077) };
     let signals = block_stop_signals();
+    // Every exit with a status other than 0 leaves `service.exit` for a
+    // starter that cannot see the status (launchd). The directory is
+    // only looked up here, never created: without it there is no record.
+    let record_dir =
+        cache_dir_or_default(opts.cache_dir.clone()).and_then(|d| std::path::absolute(d).ok());
+    let exit_with = |status: i32| -> ! {
+        if let Some(d) = &record_dir {
+            // Best effort: a missing directory means no record.
+            let _ = service::write_exit_record(d, std::process::id(), status);
+        }
+        std::process::exit(status);
+    };
     let fail = |msg: String| -> ! {
         log(&msg);
-        std::process::exit(1);
+        exit_with(1);
     };
     // A store that cannot be examined for lack of permission is the same
     // exit as one that cannot be read (see below).
@@ -1277,7 +1291,7 @@ fn cmd_service(args: &[String]) {
             "{} cannot be examined: permission denied; exiting",
             store.display()
         ));
-        std::process::exit(service::EXIT_PERMISSION);
+        exit_with(service::EXIT_PERMISSION);
     };
     let is_denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
     let store = match opts.store {
@@ -1309,7 +1323,7 @@ fn cmd_service(args: &[String]) {
         Ok(l) => l,
         Err(LockError::Busy) => {
             log("another service holds the lock; exiting");
-            std::process::exit(service::EXIT_BUSY);
+            exit_with(service::EXIT_BUSY);
         }
         Err(LockError::Failed(e)) => fail(e),
     };
@@ -1332,7 +1346,7 @@ fn cmd_service(args: &[String]) {
             "{} cannot be read: permission denied; exiting",
             store.display()
         ));
-        std::process::exit(service::EXIT_PERMISSION);
+        exit_with(service::EXIT_PERMISSION);
     }
     if !cache::remove_dead_leftovers(&dir) {
         log("another process is building; temporary build files kept");
@@ -1347,6 +1361,14 @@ fn cmd_service(args: &[String]) {
     ));
     let listener = service::bind_socket(&sock)
         .unwrap_or_else(|e| fail(format!("bind {}: {e}", sock.display())));
+    // Holding the lock and listening: an earlier record is no outcome of
+    // this start.
+    if let Err(e) = service::remove_exit_record(&dir) {
+        log(&format!(
+            "remove {}: {e}",
+            dir.join(proto::EXIT_NAME).display()
+        ));
+    }
     let socket = service::SocketFile::of(&listener)
         .unwrap_or_else(|e| fail(format!("{}: {e}", sock.display())));
     log(&format!("listening on {}", sock.display()));
@@ -1377,7 +1399,10 @@ fn cmd_service(args: &[String]) {
     socket.remove_if_ours();
     cache::remove_own_temps(&dir);
     log(&format!("exiting: {}", exit.as_str()));
-    std::process::exit(exit.code());
+    match exit.code() {
+        0 => std::process::exit(0),
+        code => exit_with(code),
+    }
 }
 
 /// `hxprobe pdf-text` (hidden, not in the usage text): the text of the PDF

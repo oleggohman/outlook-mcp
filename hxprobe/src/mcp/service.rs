@@ -1121,6 +1121,61 @@ fn lock_pid(path: &Path) -> Option<u32> {
         .ok()
 }
 
+/// Write the exit record `<dir>/service.exit`: `<pid> <status>\n`, mode
+/// 0600. Only into a directory that exists and is no symbolic link: the
+/// directory is never created for it. An existing file that is not a
+/// private regular file (a symbolic link, say) is removed first; a
+/// symbolic link is never followed.
+pub fn write_exit_record(dir: &Path, pid: u32, status: i32) -> io::Result<()> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    let path = dir.join(proto::EXIT_NAME);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| cache::check_private(&m).is_err()) {
+        std::fs::remove_file(&path)?;
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    f.write_all(format!("{pid} {status}\n").as_bytes())
+}
+
+/// The `(pid, status)` of the exit record in `dir`; `None` when there is
+/// none, or it is not a regular file, or it cannot be parsed.
+pub fn read_exit_record(dir: &Path) -> Option<(u32, i32)> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        // Non-blocking: a FIFO at the path must not hang the reader.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(proto::EXIT_NAME))
+        .ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    // A record is a few bytes; more is no record.
+    (&mut f).take(64).read_to_string(&mut text).ok()?;
+    let mut words = text.strip_suffix('\n')?.split(' ');
+    let pid = words.next()?.parse::<u32>().ok().filter(|p| *p > 0)?;
+    let status = words.next()?.parse::<i32>().ok()?;
+    words.next().is_none().then_some((pid, status))
+}
+
+/// Remove the exit record of `dir`; a missing one (or directory) is fine.
+pub fn remove_exit_record(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(proto::EXIT_NAME)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2285,5 +2340,107 @@ pub(crate) mod tests {
         wait_until("a free connection slot", REQ, || {
             r.req(&Request::Status).is_ok()
         });
+    }
+
+    // --- exit record ---
+
+    #[test]
+    fn exit_record_reads_back_and_is_private() {
+        let t = TestDir::new();
+        write_exit_record(&t.0, 4321, EXIT_PERMISSION).unwrap();
+        assert_eq!(read_exit_record(&t.0), Some((4321, EXIT_PERMISSION)));
+        let path = t.0.join(proto::EXIT_NAME);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4321 77\n");
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(m.mode() & 0o777, 0o600);
+        // A later record replaces the earlier one.
+        write_exit_record(&t.0, 99, EXIT_BUSY).unwrap();
+        assert_eq!(read_exit_record(&t.0), Some((99, EXIT_BUSY)));
+    }
+
+    #[test]
+    fn exit_record_replaces_a_wider_file() {
+        let t = TestDir::new();
+        let path = t.0.join(proto::EXIT_NAME);
+        std::fs::write(&path, b"1 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_exit_record(&t.0, 7, 1).unwrap();
+        assert_eq!(read_exit_record(&t.0), Some((7, 1)));
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(m.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn exit_record_never_follows_a_symbolic_link() {
+        let t = TestDir::new();
+        let target = t.0.join("target");
+        std::fs::write(&target, b"12 75\n").unwrap();
+        let path = t.0.join(proto::EXIT_NAME);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        // A link is no record, and reading it does not read the target.
+        assert_eq!(read_exit_record(&t.0), None);
+        write_exit_record(&t.0, 5, EXIT_PERMISSION).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "12 75\n");
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        assert!(m.file_type().is_file());
+        assert_eq!(read_exit_record(&t.0), Some((5, EXIT_PERMISSION)));
+        // Removing a link removes the link, not the target.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        remove_exit_record(&t.0).unwrap();
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn exit_record_is_not_written_without_the_directory() {
+        let t = TestDir::new();
+        let dir = t.0.join("missing");
+        assert!(write_exit_record(&dir, 1, EXIT_BUSY).is_err());
+        assert!(!dir.exists());
+        assert_eq!(read_exit_record(&dir), None);
+        // Nor through a cache directory that is a symbolic link.
+        let link = t.0.join("link");
+        let real = t.0.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(write_exit_record(&link, 1, EXIT_BUSY).is_err());
+        assert!(!real.join(proto::EXIT_NAME).exists());
+    }
+
+    #[test]
+    fn empty_or_garbled_exit_records_read_as_none() {
+        let t = TestDir::new();
+        let path = t.0.join(proto::EXIT_NAME);
+        assert_eq!(read_exit_record(&t.0), None);
+        for text in [
+            "",
+            "\n",
+            "12",
+            "12 \n",
+            "x 77\n",
+            "12 y\n",
+            "12 77 3\n",
+            "-1 77\n",
+            "0 77\n",
+            "12 77",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(read_exit_record(&t.0), None, "{text:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(read_exit_record(&t.0), None);
+    }
+
+    #[test]
+    fn removing_a_missing_exit_record_is_fine() {
+        let t = TestDir::new();
+        remove_exit_record(&t.0).unwrap();
+        write_exit_record(&t.0, 3, 1).unwrap();
+        remove_exit_record(&t.0).unwrap();
+        assert_eq!(read_exit_record(&t.0), None);
+        remove_exit_record(&t.0).unwrap();
+        remove_exit_record(&t.0.join("missing")).unwrap();
     }
 }
