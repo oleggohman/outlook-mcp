@@ -1885,7 +1885,7 @@ fn stop_with_a_server_kept_open_and_the_next_call_starts_a_new_service() {
 /// A stand-in for `launchctl` at `<d>/launchctl` that appends its
 /// arguments to `<d>/launchctl.calls` and answers by verb: `kickstart`
 /// runs `kickstart` (shell code), `print` exits 113 (not loaded), every
-/// other verb exits 0. Never the real `/bin/launchctl`.
+/// other verb exits 0. Never the real `launchctl`.
 #[cfg(target_os = "macos")]
 fn stub_launchctl(d: &Dir, kickstart: &str) -> PathBuf {
     stub_launchctl_with(d, kickstart, "exit 0")

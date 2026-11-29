@@ -1053,27 +1053,26 @@ fn cmd_mcp(args: &[String]) {
         // another starter.
         #[cfg(target_os = "macos")]
         let mode = this_start_mode().unwrap_or_else(|e| fail(e));
-        client::service_program()
-            .and_then(|program| {
-                client::Client::new(
-                    &cache_dir,
-                    cache.store_path(),
-                    program,
-                    refresh_secs,
-                    opts.idle_secs.unwrap_or(proto::DEFAULT_IDLE_SECS),
-                )
-                .map(|c| c.with_remedy(remedy.clone()))
-            })
-            .and_then(|c| {
-                // A child of this process would get the Full Disk Access of
-                // the app that runs it, not the grant of the program.
-                #[cfg(target_os = "macos")]
-                if let StartMode::Launchd(launchctl) = mode {
-                    return launchd_starter(&cache_dir, launchctl)
-                        .map(|s| c.with_starter(Box::new(s)));
-                }
-                Ok(c)
-            })
+        let service = client::service_program().and_then(|program| {
+            client::Client::new(
+                &cache_dir,
+                cache.store_path(),
+                program,
+                refresh_secs,
+                opts.idle_secs.unwrap_or(proto::DEFAULT_IDLE_SECS),
+            )
+            .map(|c| c.with_remedy(remedy.clone()))
+        });
+        // A child of this process would get the Full Disk Access of the app
+        // that runs it, not the grant of the program.
+        #[cfg(target_os = "macos")]
+        let service = service.and_then(|c| match mode {
+            StartMode::Launchd(launchctl) => {
+                launchd_starter(&cache_dir, launchctl).map(|s| c.with_starter(Box::new(s)))
+            }
+            StartMode::Spawn => Ok(c),
+        });
+        service
     };
     match service {
         Ok(c) => {
