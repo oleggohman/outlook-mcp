@@ -4,6 +4,8 @@
 pub mod attach;
 pub mod cache;
 pub mod client;
+#[cfg(target_os = "macos")]
+pub mod launchd;
 pub mod office;
 pub mod pdf;
 pub mod proto;
