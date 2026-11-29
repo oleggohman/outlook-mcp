@@ -1,12 +1,12 @@
 //! The client side of the refresh service, used by `hxprobe mcp`: make
-//! sure a service answers for the cache directory (start one as a
-//! detached child, replace an older one), then send the request.
+//! sure a service answers for the cache directory (start one through a
+//! [`Starter`], replace an older one), then send the request.
 //!
 //! A client never takes, creates or removes `service.lock`; it learns that
 //! an old service is gone from its pid ([`proto::pid_gone`]).
 
 use std::cmp::Ordering;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -45,8 +45,8 @@ pub struct Client {
     remedy: proto::Remedy,
     refresh_secs: u64,
     idle_secs: u64,
-    /// Services this process started and has not seen exit.
-    children: Vec<Child>,
+    /// What starts the service.
+    starter: Box<dyn Starter>,
     /// The pid of the service whose replies were accepted last.
     known_pid: Option<u32>,
     /// No start before this time (unix seconds), after a failed start.
@@ -61,6 +61,9 @@ pub struct Client {
     timeouts: Timeouts,
     /// The clock of the start timeout: [`Instant::now`]; tests replace it.
     clock: fn() -> Instant,
+    /// When the current call was entered, in real time: what passed since
+    /// is added to its `now` for the times it stamps (see [`Client::at`]).
+    entered: Instant,
 }
 
 /// How often a reply may lead to another round (a replaced or refusing
@@ -69,8 +72,9 @@ const MAX_ROUNDS: u32 = 3;
 
 impl Client {
     /// A client for the service of cache directory `dir` serving `store`,
-    /// started from `program` with `--refresh-secs` and `--idle-secs`. An
-    /// error when the socket path does not fit (see [`proto::socket_path`]).
+    /// started from `program` with `--refresh-secs` and `--idle-secs` as a
+    /// detached child ([`SpawnStarter`]). An error when the socket path
+    /// does not fit (see [`proto::socket_path`]).
     pub fn new(
         dir: &Path,
         store: &Path,
@@ -92,7 +96,7 @@ impl Client {
             remedy: proto::Remedy::default(),
             refresh_secs,
             idle_secs,
-            children: Vec::new(),
+            starter: Box::new(SpawnStarter::default()),
             known_pid: None,
             blocked_until: None,
             last_error: None,
@@ -105,7 +109,14 @@ impl Client {
                 refresh: proto::REFRESH_TIMEOUT,
             },
             clock: Instant::now,
+            entered: Instant::now(),
         })
+    }
+
+    /// Start the service through `starter` instead of as a detached child.
+    pub fn with_starter(mut self, starter: Box<dyn Starter>) -> Client {
+        self.starter = starter;
+        self
     }
 
     /// Shorter timeouts, for tests: the start timeout, the timeout of one
@@ -137,7 +148,18 @@ impl Client {
     /// needed; the service's status reply. A `refresh` whose build failed
     /// is an error with the build's error text.
     pub fn call(&mut self, req: &Request, now: i64) -> Result<ServiceStatus, String> {
+        self.entered = Instant::now();
         self.call_round(req, now, 0)
+    }
+
+    /// The time of a decision in the call that began at `now`: `now` plus
+    /// the whole seconds of real time since the call was entered. A start
+    /// can block for seconds, and a block or a start time counted from the
+    /// beginning of the call could be over before the call returns. Real
+    /// time, not `clock`, so a test clock does not move these stamps.
+    fn at(&self, now: i64) -> i64 {
+        let passed = i64::try_from(self.entered.elapsed().as_secs()).unwrap_or(i64::MAX);
+        now.saturating_add(passed)
     }
 
     /// [`Client::call`], in its `round`-th attempt.
@@ -148,7 +170,6 @@ impl Client {
                 self.log_path().display()
             ));
         }
-        self.reap();
         match proto::exchange(&self.sock, req, self.timeout(req)) {
             Ok(v) => return self.accept(req, &v, now, round),
             Err(ExchangeError::BadReply) => return Err(self.unreadable()),
@@ -160,7 +181,7 @@ impl Client {
         if let Some(e) = self.blocked(now) {
             return Err(e);
         }
-        let start = self.children.is_empty()
+        let start = !self.starter.busy()
             && self
                 .last_start_unix
                 .is_none_or(|t| now - t >= proto::SILENT_PEER.as_secs() as i64);
@@ -191,14 +212,22 @@ impl Client {
                 // This program is denied the store, while an older one
                 // (another file, perhaps with Full Disk Access) can read it:
                 // keep that one instead of stopping it for a start that
-                // fails. This process runs the program file its service
-                // would be started from, so its own attempt to open the
-                // store tells before any start; `own_denied` covers a
-                // service that was denied all the same. Safe only while the
-                // cache format is unchanged (`cache::FORMAT_VERSION` "3"
-                // since 0.2.0); a release that changes the format has to
-                // revisit this branch.
-                if !(self.own_denied || cache::store_denied(&self.store)) {
+                // fails. `own_denied` says that a service this process
+                // started was denied. When the service runs as a child of
+                // this process (`shares_access`, `SpawnStarter`), it runs
+                // the program file of this process under its access, so this
+                // process's own attempt to open the store tells the same
+                // before any start. Under launchd the service has an access
+                // of its own that the client cannot know before a start: an
+                // older service that works is then always stopped, also when
+                // the new one turns out to be denied, and only after such a
+                // denied start is a further older service kept. Safe only
+                // while the cache format is unchanged
+                // (`cache::FORMAT_VERSION` "3" since 0.2.0); a release that
+                // changes the format has to revisit this branch.
+                let denied = self.own_denied
+                    || (self.starter.shares_access() && cache::store_denied(&self.store));
+                if !denied {
                     return self.replace_older(req, &st, now, round);
                 }
                 log(&format!(
@@ -215,7 +244,7 @@ impl Client {
         }
         // A service this process started answers: its program can read
         // the store.
-        if self.children.iter().any(|c| c.id() == st.pid) {
+        if self.own_denied && self.starter.is_own(&st) {
             self.own_denied = false;
         }
         self.blocked_until = None;
@@ -268,7 +297,6 @@ impl Client {
                 }
             }
         }
-        self.reap();
         self.start_and_probe(req, now, round + 1, true)
     }
 
@@ -281,16 +309,18 @@ impl Client {
         round: u32,
         start: bool,
     ) -> Result<ServiceStatus, String> {
-        let deadline = (self.clock)() + self.timeouts.start;
-        // The child started here while it runs, and when the last start
-        // was. Without a start now (a service of this process is still
-        // there, or one was started a moment ago), that is the earlier
-        // start: when nobody answers, the loop below starts one as soon as
-        // none of this process is left and the silent-peer delay passed.
-        let mut child: Option<u32> = None;
+        // Whether the outcome of a start made here is watched, and when the
+        // last start returned. Without a start now (a service of this
+        // process is still there, or one was started a moment ago), that is
+        // the earlier start: when nobody answers, the loop below starts one
+        // as soon as the starter is not busy and the silent-peer delay
+        // passed. The start timeout counts from the return of the start: a
+        // start may block (launchd's throttle), and that is not the service
+        // being slow. A later start does not move it.
+        let mut watching = false;
         let mut spawned_at = if start {
-            let (pid, at) = self.spawn(now)?;
-            child = Some(pid);
+            let at = self.start(now)?;
+            watching = true;
             at
         } else {
             let limit = proto::SILENT_PEER.as_secs();
@@ -300,13 +330,14 @@ impl Client {
             let at = Instant::now();
             at.checked_sub(Duration::from_secs(ago)).unwrap_or(at)
         };
+        let deadline = (self.clock)() + self.timeouts.start;
         let mut probes = 0u32;
         loop {
-            if let Some(pid) = child {
-                match self.child_outcome(pid) {
+            if watching {
+                match self.starter.outcome() {
                     StartOutcome::Running => {}
                     // A peer took the lock; its service should answer.
-                    StartOutcome::Lost => child = None,
+                    StartOutcome::Lost => watching = false,
                     StartOutcome::Denied => {
                         self.own_denied = true;
                         let e = self.denied();
@@ -323,9 +354,9 @@ impl Client {
             }
             // The peer that won the lock stays silent, or the service that
             // was there is gone: start again.
-            if child.is_none() && spawned_at.elapsed() >= proto::SILENT_PEER && self.no_children() {
-                let (pid, at) = self.spawn(now)?;
-                (child, spawned_at) = (Some(pid), at);
+            if !watching && spawned_at.elapsed() >= proto::SILENT_PEER && !self.starter.busy() {
+                spawned_at = self.start(now)?;
+                watching = true;
             }
             match proto::exchange(&self.sock, req, self.timeout(req)) {
                 Ok(v) => return self.accept(req, &v, now, round),
@@ -351,67 +382,40 @@ impl Client {
         }
     }
 
-    /// Start a service; its pid and when. A failure blocks starts.
-    fn spawn(&mut self, now: i64) -> Result<(u32, Instant), String> {
-        self.last_start_unix = Some(now);
+    /// Start a service through the starter; when the start returned. A
+    /// failure blocks starts.
+    fn start(&mut self, now: i64) -> Result<Instant, String> {
         log(&format!(
             "starting the refresh service: {}",
             self.program.display()
         ));
-        let spawned = cache::ensure_dir(&self.dir).and_then(|()| {
-            let log =
-                open_log(&self.dir).map_err(|e| format!("{}: {e}", self.log_path().display()))?;
-            let (refresh, idle) = (self.refresh_secs.to_string(), self.idle_secs.to_string());
-            let args: [&OsStr; 9] = [
-                OsStr::new("service"),
-                OsStr::new("--store"),
-                self.store.as_os_str(),
-                OsStr::new("--cache-dir"),
-                self.dir.as_os_str(),
-                OsStr::new("--refresh-secs"),
-                OsStr::new(&refresh),
-                OsStr::new("--idle-secs"),
-                OsStr::new(&idle),
-            ];
-            spawn_detached(&self.program, &args, &self.dir, log)
-                .map_err(|e| format!("cannot start {}: {e}", self.program.display()))
-        });
-        match spawned {
-            Ok(child) => {
-                let pid = child.id();
-                self.children.push(child);
-                Ok((pid, Instant::now()))
-            }
+        let started = self.starter.start(&self.spec());
+        self.last_start_unix = Some(self.at(now));
+        match started {
+            Ok(()) => Ok(Instant::now()),
             Err(e) => Err(self.block(now, proto::START_BLOCK_SECS, e)),
         }
     }
 
-    /// What became of the child `pid` this process started; an exited one
-    /// is no longer kept.
-    fn child_outcome(&mut self, pid: u32) -> StartOutcome {
-        let Some(i) = self.children.iter().position(|c| c.id() == pid) else {
-            return StartOutcome::Failed("status unknown".into());
-        };
-        let outcome = start_outcome(self.children[i].try_wait());
-        if outcome != StartOutcome::Running {
-            // Waited for already: `try_wait` returned its status (or
-            // found it gone).
-            self.children.retain(|c| c.id() != pid);
+    /// What the service is started with, by every starter.
+    fn spec(&self) -> StartSpec {
+        let (refresh, idle) = (self.refresh_secs.to_string(), self.idle_secs.to_string());
+        let args: [&OsStr; 9] = [
+            OsStr::new("service"),
+            OsStr::new("--store"),
+            self.store.as_os_str(),
+            OsStr::new("--cache-dir"),
+            self.dir.as_os_str(),
+            OsStr::new("--refresh-secs"),
+            OsStr::new(&refresh),
+            OsStr::new("--idle-secs"),
+            OsStr::new(&idle),
+        ];
+        StartSpec {
+            program: self.program.clone(),
+            args: args.iter().map(OsString::from).collect(),
+            dir: self.dir.clone(),
         }
-        outcome
-    }
-
-    /// Forget the children that exited; one whose status cannot be read
-    /// counts as exited.
-    fn reap(&mut self) {
-        self.children
-            .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
-    }
-
-    /// Whether no service this process started is left.
-    fn no_children(&mut self) -> bool {
-        self.reap();
-        self.children.is_empty()
     }
 
     /// The remembered error while starts are blocked at `now`.
@@ -422,10 +426,11 @@ impl Client {
         }
     }
 
-    /// Block starts for `secs` from `now` with error `e`; returns `e`.
+    /// Block starts for `secs` from the time of this decision in the call
+    /// that began at `now` (see [`Client::at`]) with error `e`; returns `e`.
     fn block(&mut self, now: i64, secs: i64, e: String) -> String {
         log(&format!("refresh service not available: {e}"));
-        self.blocked_until = Some(now + secs);
+        self.blocked_until = Some(self.at(now) + secs);
         self.last_error = Some(e.clone());
         e
     }
@@ -524,9 +529,103 @@ fn program_from(exe: io::Result<PathBuf>, argv0: Option<&OsStr>) -> Result<PathB
         })
 }
 
+/// What a [`Starter`] starts: the program, its arguments, and the cache
+/// directory (its working directory, where `service.log` is).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartSpec {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub dir: PathBuf,
+}
+
+/// How a [`Client`] starts the service. Called from the one thread that
+/// uses the client, so one `start` returns before the next begins.
+pub trait Starter: std::fmt::Debug + Send {
+    /// Start the service; an error is a start that failed at once.
+    fn start(&mut self, spec: &StartSpec) -> Result<(), String>;
+    /// What became of the last start.
+    fn outcome(&mut self) -> StartOutcome;
+    /// A service this starter started is still running: no new start.
+    fn busy(&mut self) -> bool;
+    /// The service that sent `st` is one this starter started.
+    fn is_own(&mut self, st: &ServiceStatus) -> bool;
+    /// This process's own access to the store predicts the service's.
+    fn shares_access(&self) -> bool;
+    /// The launch agent, for `store_status`; `None` without one.
+    fn view(&mut self, _spec: &StartSpec) -> Option<proto::AgentView> {
+        None
+    }
+}
+
+/// Starts the service as a detached child of this process
+/// ([`spawn_detached`]), its output in `service.log`.
+#[derive(Debug, Default)]
+pub struct SpawnStarter {
+    /// Services this process started and has not seen exit.
+    children: Vec<Child>,
+    /// The pid of the last child started.
+    last: Option<u32>,
+}
+
+impl SpawnStarter {
+    /// Forget the children that exited; one whose status cannot be read
+    /// counts as exited.
+    fn reap(&mut self) {
+        self.children
+            .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    }
+}
+
+impl Starter for SpawnStarter {
+    fn start(&mut self, spec: &StartSpec) -> Result<(), String> {
+        self.reap();
+        cache::ensure_dir(&spec.dir)?;
+        let log = open_log(&spec.dir)
+            .map_err(|e| format!("{}: {e}", spec.dir.join(proto::LOG_NAME).display()))?;
+        let args: Vec<&OsStr> = spec.args.iter().map(OsString::as_os_str).collect();
+        let child = spawn_detached(&spec.program, &args, &spec.dir, log)
+            .map_err(|e| format!("cannot start {}: {e}", spec.program.display()))?;
+        self.last = Some(child.id());
+        self.children.push(child);
+        Ok(())
+    }
+
+    /// What became of the last child; an exited one is no longer kept.
+    fn outcome(&mut self) -> StartOutcome {
+        let Some((i, pid)) = self.last.and_then(|pid| {
+            let i = self.children.iter().position(|c| c.id() == pid)?;
+            Some((i, pid))
+        }) else {
+            return StartOutcome::Failed("status unknown".into());
+        };
+        let outcome = start_outcome(self.children[i].try_wait());
+        if outcome != StartOutcome::Running {
+            // Waited for already: `try_wait` returned its status (or
+            // found it gone).
+            self.children.retain(|c| c.id() != pid);
+        }
+        outcome
+    }
+
+    fn busy(&mut self) -> bool {
+        self.reap();
+        !self.children.is_empty()
+    }
+
+    fn is_own(&mut self, st: &ServiceStatus) -> bool {
+        self.reap();
+        self.children.iter().any(|c| c.id() == st.pid)
+    }
+
+    /// The child runs this process's program file under its access.
+    fn shares_access(&self) -> bool {
+        true
+    }
+}
+
 /// What a started service's exit status says.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum StartOutcome {
+pub enum StartOutcome {
     Running,
     /// Exit 75: another service holds the lock.
     Lost,
@@ -554,7 +653,7 @@ fn start_outcome(r: io::Result<Option<ExitStatus>>) -> StartOutcome {
 /// `service.log.1` first when it is larger than [`proto::LOG_ROTATE_BYTES`].
 /// An existing one that is not a private regular file is removed and
 /// created again; a symbolic link is never followed.
-fn open_log(dir: &Path) -> io::Result<File> {
+pub(crate) fn open_log(dir: &Path) -> io::Result<File> {
     let path = dir.join(proto::LOG_NAME);
     match std::fs::symlink_metadata(&path) {
         Ok(m) if cache::check_private(&m).is_err() => std::fs::remove_file(&path)?,
@@ -702,10 +801,10 @@ mod tests {
 
     /// A start-timeout clock: real time until it has seen the child of
     /// [`EXIT_GATE`] gone at two of its readings, an hour later from then.
-    /// The client reads it once before the start (no pid file yet) and then
-    /// at the end of each probe round, after it looked at its child; so by
-    /// the second reading that saw the child gone, the client has seen the
-    /// exit too.
+    /// The client reads it once when the start returned (the child may be
+    /// gone already) and then at the end of each probe round, after it
+    /// looked at its child; so by the second reading that saw the child
+    /// gone, the client has seen the exit too.
     fn after_exit_clock() -> Instant {
         let now = Instant::now();
         let mut gate = EXIT_GATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1199,7 +1298,11 @@ mod tests {
         );
         // Declared after `t`, so it is dropped before the directory is removed.
         let _sleeper = KillOnDrop(t.cache().join("pid"));
-        let mut c = t.client(program).with_timeouts(LONG, SHORT, SHORT);
+        let spawn = SharedSpawn::default();
+        let mut c = t
+            .client(program)
+            .with_timeouts(LONG, SHORT, SHORT)
+            .with_starter(Box::new(spawn.clone()));
         assert!(c
             .call(&Request::Touch, NOW)
             .unwrap_err()
@@ -1236,7 +1339,7 @@ mod tests {
         assert!(!c.own_denied);
         assert_eq!(t.runs(), 2);
         // The own service ends; an older one appears and is replaced again.
-        for child in &mut c.children {
+        for child in &mut spawn.get().children {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1260,9 +1363,11 @@ mod tests {
         let t = TestDir::new();
         // The script leaves its pid; the start timeout passes only once the
         // client has seen it exit.
+        let spawn = SharedSpawn::default();
         let mut c = t
             .client(t.script("svc", "echo $$ > pid\nexit 75"))
-            .with_timeouts(LONG, SHORT, SHORT);
+            .with_timeouts(LONG, SHORT, SHORT)
+            .with_starter(Box::new(spawn.clone()));
         c.clock = after_exit_clock;
         let _gate = ExitGate::set(t.cache().join("pid"));
         let started = Instant::now();
@@ -1277,7 +1382,7 @@ mod tests {
         // No second start inside the silent-peer delay.
         assert_eq!(t.runs(), 1);
         // The exited child is not kept.
-        assert!(c.children.is_empty());
+        assert!(spawn.get().children.is_empty());
         // Blocked: answered at once with the same error.
         assert_eq!(c.call(&Request::Touch, NOW + 1), Err(e));
         assert_eq!(t.runs(), 1);
@@ -1305,18 +1410,22 @@ mod tests {
     fn call_while_the_own_service_ends_starts_a_new_one_when_it_is_gone() {
         let _p = process_lock();
         let t = TestDir::new();
+        let spawn = SharedSpawn::default();
         let mut c = t
             .client(t.script("svc", "exit 3"))
-            .with_timeouts(LONG, SHORT, SHORT);
+            .with_timeouts(LONG, SHORT, SHORT)
+            .with_starter(Box::new(spawn.clone()));
         // The service this client started long ago has closed its socket
         // and exits in a moment.
         c.last_start_unix = Some(NOW - 1000);
-        c.children
+        spawn
+            .get()
+            .children
             .push(Command::new("sleep").arg("0.3").spawn().unwrap());
         let e = c.call(&Request::Touch, NOW).unwrap_err();
         assert!(e.contains("exit status: 3"), "{e}");
         assert_eq!(t.runs(), 1);
-        assert!(c.children.is_empty());
+        assert!(spawn.get().children.is_empty());
     }
 
     #[test]
@@ -1343,9 +1452,11 @@ mod tests {
     fn exited_children_are_not_kept() {
         let _p = process_lock();
         let t = TestDir::new();
-        let store = t.store();
-        let _played = Played::start(&t.sock(), move |_| status_line(proto::VERSION, 1, &store));
-        let mut c = t.client(t.script("svc", "exit 3"));
+        let spawn = SharedSpawn::default();
+        let mut c = t
+            .client(t.script("svc", "exit 3"))
+            .with_timeouts(LONG, SHORT, SHORT)
+            .with_starter(Box::new(spawn.clone()));
         // One child that exits by itself, one whose status was taken by
         // someone else (`try_wait` then fails with ECHILD).
         let exited = Command::new("true").spawn().unwrap();
@@ -1355,11 +1466,14 @@ mod tests {
         let r = unsafe { libc::waitpid(reaped.id() as libc::pid_t, &mut status, 0) };
         assert_eq!(r, reaped.id() as libc::pid_t);
         assert!(reaped_fails(&reaped));
-        c.children.push(exited);
-        c.children.push(reaped);
+        spawn.get().children.push(exited);
+        spawn.get().children.push(reaped);
         thread::sleep(Duration::from_millis(100));
-        c.call(&Request::Touch, NOW).unwrap();
-        assert!(c.children.is_empty());
+        // Neither holds back a start, and neither is kept.
+        let e = c.call(&Request::Touch, NOW).unwrap_err();
+        assert!(e.contains("exit status: 3"), "{e}");
+        assert_eq!(t.runs(), 1);
+        assert!(spawn.get().children.is_empty());
     }
 
     /// Whether `try_wait` of `child` fails, without changing it.
@@ -1367,6 +1481,548 @@ mod tests {
         let mut status = 0;
         // SAFETY: WNOHANG on our own child's pid only asks.
         unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WNOHANG) == -1 }
+    }
+
+    // --- the starters ---
+
+    /// A [`SpawnStarter`] that the test can look into after handing it to
+    /// a client.
+    #[derive(Debug, Clone, Default)]
+    struct SharedSpawn(Arc<Mutex<SpawnStarter>>);
+
+    impl SharedSpawn {
+        fn get(&self) -> std::sync::MutexGuard<'_, SpawnStarter> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    impl Starter for SharedSpawn {
+        fn start(&mut self, spec: &StartSpec) -> Result<(), String> {
+            self.get().start(spec)
+        }
+        fn outcome(&mut self) -> StartOutcome {
+            self.get().outcome()
+        }
+        fn busy(&mut self) -> bool {
+            self.get().busy()
+        }
+        fn is_own(&mut self, st: &ServiceStatus) -> bool {
+            self.get().is_own(st)
+        }
+        fn shares_access(&self) -> bool {
+            self.get().shares_access()
+        }
+    }
+
+    /// What a [`Scripted`] starter saw, and what it answers.
+    #[derive(Debug)]
+    struct ScriptState {
+        /// When each `start` was entered, and when it returned.
+        entered: Vec<Instant>,
+        returned: Vec<Instant>,
+        /// A `start` was entered before the one before had returned.
+        overlapped: bool,
+        /// A `start` was entered while `busy` was true.
+        started_while_busy: bool,
+        outcome: StartOutcome,
+        busy: bool,
+        /// The pids `is_own` is true for.
+        own: Vec<u32>,
+        shares: bool,
+    }
+
+    type Shared = Arc<Mutex<ScriptState>>;
+
+    fn state(s: &Shared) -> std::sync::MutexGuard<'_, ScriptState> {
+        s.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The `n`-th start (from 0) of a [`Scripted`] starter; runs without
+    /// the state locked.
+    type OnStart = Box<dyn FnMut(usize, &Shared) -> Result<(), String> + Send>;
+
+    /// A starter that runs `on_start` for each start and answers from its
+    /// state.
+    struct Scripted {
+        state: Shared,
+        on_start: OnStart,
+    }
+
+    impl std::fmt::Debug for Scripted {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Scripted")
+        }
+    }
+
+    impl Scripted {
+        fn new(
+            shares: bool,
+            on_start: impl FnMut(usize, &Shared) -> Result<(), String> + Send + 'static,
+        ) -> (Scripted, Shared) {
+            let state = Arc::new(Mutex::new(ScriptState {
+                entered: Vec::new(),
+                returned: Vec::new(),
+                overlapped: false,
+                started_while_busy: false,
+                outcome: StartOutcome::Running,
+                busy: false,
+                own: Vec::new(),
+                shares,
+            }));
+            let s = Scripted {
+                state: Arc::clone(&state),
+                on_start: Box::new(on_start),
+            };
+            (s, state)
+        }
+    }
+
+    impl Starter for Scripted {
+        fn start(&mut self, _spec: &StartSpec) -> Result<(), String> {
+            let n = {
+                let mut s = state(&self.state);
+                if s.entered.len() > s.returned.len() {
+                    s.overlapped = true;
+                }
+                if s.busy {
+                    s.started_while_busy = true;
+                }
+                s.entered.push(Instant::now());
+                s.entered.len() - 1
+            };
+            let r = (self.on_start)(n, &self.state);
+            state(&self.state).returned.push(Instant::now());
+            r
+        }
+        fn outcome(&mut self) -> StartOutcome {
+            state(&self.state).outcome.clone()
+        }
+        fn busy(&mut self) -> bool {
+            state(&self.state).busy
+        }
+        fn is_own(&mut self, st: &ServiceStatus) -> bool {
+            state(&self.state).own.contains(&st.pid)
+        }
+        fn shares_access(&self) -> bool {
+            state(&self.state).shares
+        }
+    }
+
+    /// A client of `t` over `starter`; its program is never run.
+    fn scripted_client(t: &TestDir, starter: Scripted) -> Client {
+        t.client(PathBuf::from("/no/such/program"))
+            .with_starter(Box::new(starter))
+    }
+
+    fn starts(s: &Shared) -> usize {
+        state(s).entered.len()
+    }
+
+    /// A socket on `sock` that accepts connections and never answers; when
+    /// each connection was accepted. Ends when dropped.
+    struct Silent {
+        accepted: Arc<Mutex<Vec<Instant>>>,
+        done: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Silent {
+        fn start(sock: &Path) -> Silent {
+            let listener = UnixListener::bind(sock).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let accepted = Arc::new(Mutex::new(Vec::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            let (seen, stop) = (Arc::clone(&accepted), Arc::clone(&done));
+            let thread = thread::spawn(move || {
+                let mut open = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            seen.lock().unwrap().push(Instant::now());
+                            open.push(s);
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            Silent {
+                accepted,
+                done,
+                thread: Some(thread),
+            }
+        }
+
+        /// How many connections were accepted after `at`.
+        fn after(&self, at: Instant) -> usize {
+            self.accepted
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| **t > at)
+                .count()
+        }
+    }
+
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::SeqCst);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn spec_of(t: &TestDir, program: PathBuf, args: &[&str]) -> StartSpec {
+        StartSpec {
+            program,
+            args: args.iter().map(OsString::from).collect(),
+            dir: t.cache(),
+        }
+    }
+
+    /// The outcome of `s` once it is not `Running`, waiting up to 5 s.
+    fn settled(s: &mut SpawnStarter) -> StartOutcome {
+        let started = Instant::now();
+        loop {
+            let o = s.outcome();
+            if o != StartOutcome::Running || started.elapsed() > Duration::from_secs(5) {
+                return o;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn spawn_starter_runs_the_spec_with_the_log_as_stderr() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let program = t.script("svc", "printf '%s\\n' \"$@\" > args\necho err >&2\nexit 3");
+        let mut s = SpawnStarter::default();
+        s.start(&spec_of(&t, program, &["service", "--idle-secs", "a b"]))
+            .unwrap();
+        assert!(matches!(settled(&mut s), StartOutcome::Failed(_)));
+        // It ran in the cache directory.
+        assert_eq!(t.runs(), 1);
+        let args = std::fs::read_to_string(t.cache().join("args")).unwrap();
+        assert_eq!(args, "service\n--idle-secs\na b\n");
+        let log = std::fs::read_to_string(t.cache().join(proto::LOG_NAME)).unwrap();
+        assert!(log.contains("err"), "{log}");
+        // A program that cannot be run is an error at once.
+        let e = s
+            .start(&spec_of(&t, PathBuf::from("/no/such/program"), &[]))
+            .unwrap_err();
+        assert!(e.contains("cannot start /no/such/program"), "{e}");
+    }
+
+    #[test]
+    fn spawn_starter_outcome_and_busy_follow_the_child() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let program = t.script("svc", "while [ ! -f go ]; do sleep 0.01; done\nexit \"$1\"");
+        let mut s = SpawnStarter::default();
+        s.start(&spec_of(&t, program.clone(), &["75"])).unwrap();
+        assert_eq!(s.outcome(), StartOutcome::Running);
+        assert!(s.busy());
+        std::fs::write(t.cache().join("go"), b"").unwrap();
+        assert_eq!(settled(&mut s), StartOutcome::Lost);
+        assert!(!s.busy());
+        for (code, want) in [
+            ("77", StartOutcome::Denied),
+            ("3", StartOutcome::Failed("exit status: 3".into())),
+        ] {
+            s.start(&spec_of(&t, program.clone(), &[code])).unwrap();
+            assert_eq!(settled(&mut s), want);
+            assert!(!s.busy());
+        }
+    }
+
+    #[test]
+    fn spawn_starter_counts_a_child_reaped_elsewhere_as_exited() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let mut s = SpawnStarter::default();
+        s.start(&spec_of(&t, t.script("svc", "exit 0"), &[]))
+            .unwrap();
+        let pid = s.children[0].id();
+        let mut status = 0;
+        // SAFETY: waits for our own child; std has not reaped it.
+        let r = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        assert_eq!(r, pid as libc::pid_t);
+        assert_eq!(s.outcome(), StartOutcome::Failed("status unknown".into()));
+        assert!(!s.busy());
+        assert!(s.children.is_empty());
+    }
+
+    #[test]
+    fn spawn_starter_owns_only_its_children_and_shares_access() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let mut s = SpawnStarter::default();
+        s.start(&spec_of(&t, t.script("svc", "exec sleep 5"), &[]))
+            .unwrap();
+        let pid = s.children[0].id();
+        let status = |pid| ServiceStatus {
+            ok: true,
+            version: proto::VERSION.into(),
+            pid,
+            ..ServiceStatus::default()
+        };
+        assert!(s.is_own(&status(pid)));
+        assert!(!s.is_own(&status(4242)));
+        assert!(s.shares_access());
+        assert_eq!(s.view(&spec_of(&t, PathBuf::from("/p"), &[])), None);
+        for c in &mut s.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    #[test]
+    fn starter_without_shared_access_replaces_an_older_service_while_the_store_is_denied() {
+        let _p = process_lock();
+        // SAFETY: geteuid() has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Mode 000 does not deny root.
+            return;
+        }
+        let t = TestDir::new();
+        let store = t.store();
+        let mode = |m| std::fs::set_permissions(&store, std::fs::Permissions::from_mode(m));
+        let (starter, s) = Scripted::new(false, |_, s| {
+            state(s).outcome = StartOutcome::Denied;
+            Ok(())
+        });
+        let mut c = scripted_client(&t, starter).with_timeouts(LONG, SHORT, SHORT);
+        let (reported, gone) = (store.clone(), gone_pid());
+        let older = Played::start(&t.sock(), move |r| match r {
+            Request::Shutdown { .. } => "{\"ok\":true,\"stopping\":true}\n".into(),
+            _ => status_line("0.0.1", gone, &reported),
+        });
+        mode(0o000).unwrap();
+        let first = c.call(&Request::Touch, NOW);
+        // Its play ended at the shutdown and removed the socket.
+        let stopped = older.requests();
+        drop(older);
+        // A further older service, after the denied start: kept.
+        let reported = store.clone();
+        let further = Played::start(&t.sock(), move |_| status_line("0.0.1", 4242, &reported));
+        let second = c.call(&Request::Touch, NOW + 1);
+        mode(0o600).unwrap();
+        // This process cannot open the store, and the older service was
+        // stopped all the same.
+        let e = first.unwrap_err();
+        assert!(e.contains(proto::DENIED), "{e}");
+        assert_eq!(stopped, [Request::Touch, shutdown("0.0.1")]);
+        assert!(c.own_denied);
+        assert_eq!(second.unwrap().pid, 4242);
+        assert_eq!(further.requests(), [Request::Touch]);
+        assert_eq!(starts(&s), 1);
+    }
+
+    #[test]
+    fn own_denied_is_cleared_only_by_a_service_the_starter_owns() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let (starter, s) = Scripted::new(true, |_, s| {
+            state(s).outcome = StartOutcome::Denied;
+            Ok(())
+        });
+        let mut c = scripted_client(&t, starter).with_timeouts(LONG, SHORT, SHORT);
+        assert!(c
+            .call(&Request::Touch, NOW)
+            .unwrap_err()
+            .contains(proto::DENIED));
+        assert!(c.own_denied);
+        let store = t.store();
+        let other = Played::start(&t.sock(), move |_| {
+            status_line(proto::VERSION, 4242, &store)
+        });
+        assert_eq!(c.call(&Request::Touch, NOW + 1).unwrap().pid, 4242);
+        assert!(c.own_denied);
+        drop(other);
+        std::fs::remove_file(t.sock()).unwrap();
+        state(&s).own.push(4343);
+        let store = t.store();
+        let _own = Played::start(&t.sock(), move |_| {
+            status_line(proto::VERSION, 4343, &store)
+        });
+        assert_eq!(c.call(&Request::Touch, NOW + 2).unwrap().pid, 4343);
+        assert!(!c.own_denied);
+        assert_eq!(starts(&s), 1);
+    }
+
+    #[test]
+    fn lost_start_is_repeated_after_the_silent_peer_delay_unless_busy() {
+        let _p = process_lock();
+        let timeout = Duration::from_secs(3);
+        for busy in [false, true] {
+            let t = TestDir::new();
+            let (starter, s) = Scripted::new(true, move |_, s| {
+                let mut s = state(s);
+                s.outcome = StartOutcome::Lost;
+                s.busy = busy;
+                Ok(())
+            });
+            let mut c = scripted_client(&t, starter).with_timeouts(timeout, SHORT, SHORT);
+            let e = c.call(&Request::Touch, NOW).unwrap_err();
+            assert!(e.contains("did not start"), "{e}");
+            let s = state(&s);
+            assert!(!s.overlapped && !s.started_while_busy);
+            if busy {
+                assert_eq!(s.entered.len(), 1);
+            } else {
+                assert_eq!(s.entered.len(), 2);
+                assert!(s.entered[1] - s.returned[0] >= proto::SILENT_PEER);
+            }
+        }
+    }
+
+    #[test]
+    fn start_error_is_blocked_by_the_client() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let (starter, s) = Scripted::new(true, |_, _| Err("cannot start: boom".into()));
+        let mut c = scripted_client(&t, starter).with_timeouts(LONG, SHORT, SHORT);
+        let e = c.call(&Request::Touch, NOW).unwrap_err();
+        assert_eq!(e, "cannot start: boom");
+        assert_eq!(
+            c.call(&Request::Touch, NOW + proto::START_BLOCK_SECS - 1),
+            Err(e)
+        );
+        assert_eq!(starts(&s), 1);
+        assert!(c
+            .call(&Request::Touch, NOW + proto::START_BLOCK_SECS)
+            .is_err());
+        assert_eq!(starts(&s), 2);
+    }
+
+    #[test]
+    fn start_timeout_counts_from_the_return_of_a_blocking_start() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let (sock, store) = (t.sock(), t.store());
+        let service = Arc::new(Mutex::new(None));
+        let pending = Arc::clone(&service);
+        // Blocks longer than the whole start timeout; its service answers
+        // 100 ms after it returned.
+        let (starter, s) = Scripted::new(true, move |_, _| {
+            thread::sleep(Duration::from_secs(1));
+            let (sock, store) = (sock.clone(), store.clone());
+            *pending.lock().unwrap() = Some(thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                Played::start(&sock, move |_| status_line(proto::VERSION, 4242, &store))
+            }));
+            Ok(())
+        });
+        let mut c = scripted_client(&t, starter).with_timeouts(SHORT, SHORT, SHORT);
+        let r = c.call(&Request::Touch, NOW);
+        let played = service.lock().unwrap().take().unwrap().join().unwrap();
+        assert_eq!(r.unwrap().pid, 4242);
+        assert_eq!(played.requests(), [Request::Touch]);
+        assert_eq!(starts(&s), 1);
+    }
+
+    #[test]
+    fn restart_that_blocks_past_the_deadline_gets_one_more_request() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let silent = Silent::start(&t.sock());
+        // The first start is lost at once; the second blocks past the
+        // deadline and is lost too.
+        let (starter, s) = Scripted::new(true, |n, s| {
+            if n > 0 {
+                thread::sleep(Duration::from_secs(1));
+            }
+            state(s).outcome = StartOutcome::Lost;
+            Ok(())
+        });
+        let mut c = scripted_client(&t, starter).with_timeouts(
+            Duration::from_millis(2500),
+            Duration::from_millis(100),
+            SHORT,
+        );
+        let e = c.call(&Request::Touch, NOW).unwrap_err();
+        assert!(e.contains("did not start"), "{e}");
+        let s = state(&s);
+        assert_eq!(s.entered.len(), 2);
+        assert!(!s.overlapped && !s.started_while_busy);
+        assert_eq!(silent.after(s.returned[1]), 1);
+    }
+
+    #[test]
+    fn failed_blocking_start_is_blocked_from_its_return() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let (starter, s) = Scripted::new(true, |_, _| {
+            thread::sleep(Duration::from_millis(1200));
+            Err("cannot start: boom".into())
+        });
+        let mut c = scripted_client(&t, starter).with_timeouts(SHORT, SHORT, SHORT);
+        let started = Instant::now();
+        let e = c.call(&Request::Touch, NOW).unwrap_err();
+        let took = started.elapsed().as_secs() as i64;
+        // Counted from the call's start, the block would be over here.
+        assert_eq!(
+            c.call(&Request::Touch, NOW + proto::START_BLOCK_SECS),
+            Err(e)
+        );
+        assert_eq!(starts(&s), 1);
+        assert!(c
+            .call(&Request::Touch, NOW + took + proto::START_BLOCK_SECS)
+            .is_err());
+        assert_eq!(starts(&s), 2);
+    }
+
+    #[test]
+    fn denied_after_a_blocking_start_is_blocked_from_the_decision() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let (starter, s) = Scripted::new(true, |_, s| {
+            thread::sleep(Duration::from_millis(1200));
+            state(s).outcome = StartOutcome::Denied;
+            Ok(())
+        });
+        let mut c = scripted_client(&t, starter).with_timeouts(LONG, SHORT, SHORT);
+        let started = Instant::now();
+        let e = c.call(&Request::Touch, NOW).unwrap_err();
+        let took = started.elapsed().as_secs() as i64;
+        assert!(e.contains(proto::DENIED), "{e}");
+        assert_eq!(
+            c.call(&Request::Touch, NOW + proto::PERMISSION_BLOCK_SECS),
+            Err(e)
+        );
+        assert_eq!(starts(&s), 1);
+        assert!(c
+            .call(&Request::Touch, NOW + took + proto::PERMISSION_BLOCK_SECS)
+            .is_err());
+        assert_eq!(starts(&s), 2);
+    }
+
+    #[test]
+    fn call_right_after_a_blocking_start_waits_the_silent_peer_delay_from_its_return() {
+        let _p = process_lock();
+        let t = TestDir::new();
+        let (sock, store) = (t.sock(), t.store());
+        let service = Arc::new(Mutex::new(None));
+        let running = Arc::clone(&service);
+        let (starter, s) = Scripted::new(true, move |_, _| {
+            thread::sleep(Duration::from_millis(2200));
+            let store = store.clone();
+            *running.lock().unwrap() = Some(Played::start(&sock, move |_| {
+                status_line(proto::VERSION, 4242, &store)
+            }));
+            Ok(())
+        });
+        let mut c = scripted_client(&t, starter).with_timeouts(SHORT, SHORT, SHORT);
+        let started = Instant::now();
+        assert_eq!(c.call(&Request::Touch, NOW).unwrap().pid, 4242);
+        let took = started.elapsed().as_secs() as i64;
+        // The service is gone at once.
+        drop(service.lock().unwrap().take());
+        std::fs::remove_file(t.sock()).unwrap();
+        let e = c.call(&Request::Touch, NOW + took).unwrap_err();
+        assert!(e.contains("did not start"), "{e}");
+        assert_eq!(starts(&s), 1);
     }
 
     // --- the program ---
