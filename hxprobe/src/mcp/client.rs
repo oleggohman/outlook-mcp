@@ -1216,6 +1216,8 @@ mod tests {
         let e = c.call(&Request::Touch, NOW).unwrap_err();
         // At the exit, well before the start timeout.
         assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
+        // The block counts from the decision, whole seconds into the call.
+        let took = started.elapsed().as_secs() as i64;
         assert!(e.contains("exit status: 3"), "{e}");
         assert!(e.contains(proto::LOG_NAME), "{e}");
         assert_eq!(t.runs(), 1);
@@ -1225,7 +1227,7 @@ mod tests {
         );
         assert_eq!(t.runs(), 1);
         assert!(c
-            .call(&Request::Touch, NOW + proto::START_BLOCK_SECS)
+            .call(&Request::Touch, NOW + took + proto::START_BLOCK_SECS)
             .is_err());
         assert_eq!(t.runs(), 2);
     }
@@ -1245,6 +1247,8 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+        // The block counts from the decision, whole seconds into the call.
+        let took = started.elapsed().as_secs() as i64;
         let remedy = proto::Remedy {
             program: Some(program),
             note: None,
@@ -1260,7 +1264,7 @@ mod tests {
         );
         assert_eq!(t.runs(), 1);
         assert!(c
-            .call(&Request::Touch, NOW + proto::PERMISSION_BLOCK_SECS)
+            .call(&Request::Touch, NOW + took + proto::PERMISSION_BLOCK_SECS)
             .is_err());
         assert_eq!(t.runs(), 2);
     }
@@ -2503,15 +2507,13 @@ mod tests {
                 service::write_exit_record(&dir, pid, service::EXIT_BUSY).unwrap();
                 None
             });
-            let mut c = client_over(&t, starter(&t, &fake)).with_timeouts(
-                Duration::from_millis(2500),
-                SHORT,
-                SHORT,
-            );
+            // A second of margin after the restart at `proto::SILENT_PEER`.
+            let timeout = Duration::from_secs(3);
+            let mut c = client_over(&t, starter(&t, &fake)).with_timeouts(timeout, SHORT, SHORT);
             let started = Instant::now();
             let e = c.call(&Request::Touch, NOW).unwrap_err();
             assert!(e.contains("did not start"), "{e}");
-            assert!(started.elapsed() >= Duration::from_millis(2500));
+            assert!(started.elapsed() >= timeout);
             // Started again once the silent-peer delay passed.
             assert_eq!(spans.lock().unwrap().len(), 2);
             assert!(gaps(&spans)[0] >= proto::SILENT_PEER, "{:?}", gaps(&spans));

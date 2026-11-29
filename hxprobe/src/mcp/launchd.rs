@@ -1988,7 +1988,7 @@ mod tests {
             let returned = Instant::now();
             assert_eq!(s.outcome(), StartOutcome::Running);
             // The wait is `proto::SILENT_PEER`, the client's restart wait.
-            thread::sleep(proto::SILENT_PEER - Duration::from_millis(300));
+            thread::sleep(proto::SILENT_PEER - Duration::from_secs(1));
             assert_eq!(s.outcome(), StartOutcome::Running);
             while returned.elapsed() < proto::SILENT_PEER {
                 thread::sleep(Duration::from_millis(20));
