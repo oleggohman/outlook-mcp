@@ -632,6 +632,14 @@ status 2.
    as the server does before it derives the label of the agent, so a
    relative path, a trailing slash or a path through a symbolic link names
    the same agent, also when the directory is already gone.
+
+   Run `--uninstall` as the user who used the server: it looks for the
+   plist in that user's home (`$HOME`) and unloads the job from that
+   user's launchd domain (`gui/<uid>`). Run as root or as another user
+   (from a management script, say) it finds nothing there, says that the
+   agent was not installed and exits 0. A script that runs as root can
+   use `launchctl asuser <uid> sudo -H -u <user>
+   /Users/Shared/hxprobe/bin/hxprobe service --uninstall`.
 2. Remove the plugin, or the MCP registration, from each client.
 3. Remove the program and the cache:
 
